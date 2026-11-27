@@ -148,3 +148,36 @@ help-module-mod = Moderación
 help-module-ticket = Tickets
 help-module-economy = Economía y XP
 help-module-fun = Diversión
+
+# Bienvenidas y previsualización
+greeting-config-saved = Configuración de saludos actualizada para **{ $guild }**.
+greeting-preview-sent = Vista previa renderizada con el pipeline real de saludos.
+greeting-disabled = Los mensajes de { $kind } están desactivados en este servidor.
+
+# Moderación extendida
+mod-lock-applied = 🔒 Canal { $channel } bloqueado por { $moderator } ({ $reason }).
+mod-unlock-applied = 🔓 Canal { $channel } desbloqueado por { $moderator } ({ $reason }).
+mod-logs-title = 🛡️ Historial de moderación · { $user } ({ $count })
+mod-logs-empty = No hay infracciones registradas para { $user }.
+mod-no-active-sanction = No hay sanción activa de tipo { $action } para { $user }.
+
+# Tickets extendidos
+ticket-category-saved = 🎫 Categoría de tickets **{ $category }** guardada.
+ticket-category-deleted = Categoría de tickets **{ $category }** eliminada.
+ticket-category-not-found = No se encontró la categoría de tickets **{ $category }**.
+ticket-duplicate-active = Ya tienes un ticket activo en **{ $category }** (#{ $ticket }).
+ticket-list-title = 🎫 Resumen de tickets ({ $count })
+ticket-list-empty = No se encontraron tickets con ese filtro.
+ticket-notes-title = 📝 Notas internas · #{ $ticket } ({ $count })
+ticket-notes-empty = No hay notas internas en el ticket #{ $ticket }.
+ticket-transcript-dm = 📦 Archivo de transcripción comprimida adjunto para el ticket #{ $ticket } en **{ $guild }**.
+ticket-btn-claim = Reclamar
+ticket-btn-unclaim = Liberar
+ticket-btn-close = Cerrar
+ticket-btn-reopen = Reabrir
+ticket-btn-transcript = Transcripción
+
+# Diversión y auditoría
+fun-dice-rolled = 🎲 Tiraste un d{ $sides } -> **{ $result }**
+fun-8ball-answer = 🎱 La bola 8 cósmica dice: **{ $answer }**
+audit-log-title = 📋 Evento de auditoría · { $action }

@@ -682,18 +682,7 @@ fn sanitize_card_copy(text: &str) -> String {
     text.replace("**", "").replace('\u{FE0F}', "")
 }
 
-/// Computes visual level progress in `8.0..=100.0` percent from level and total XP.
-#[expect(clippy::cast_precision_loss)]
+/// Computes visual level progress in `8.0..=100.0` percent using domain curve (`base_xp = 100`).
 fn xp_progress_percent(level: u32, xp: u64) -> f32 {
-    if xp == 0 {
-        return 8.0;
-    }
-    let next_threshold = u64::from(level.saturating_add(1))
-        .saturating_mul(250)
-        .max(250);
-    let current_floor = u64::from(level).saturating_mul(250);
-    let span = next_threshold.saturating_sub(current_floor).max(1);
-    let gained = xp.saturating_sub(current_floor).min(span);
-    let pct = (gained as f32 / span as f32) * 100.0;
-    pct.clamp(10.0, 100.0)
+    nebulosa_domain::xp_progress_percent(level, xp, 100)
 }

@@ -62,3 +62,4 @@ toml = "1.2"
 wiremock = "0.6"
 insta = { version = "1.49", features = ["json"] }
 proptest = "1.12"
+flate2 = "1.1"

@@ -148,3 +148,36 @@ help-module-mod = 管理处罚
 help-module-ticket = 工单系统
 help-module-economy = 经济与经验
 help-module-fun = 趣味指令
+
+# 欢迎与预览
+greeting-config-saved = 已更新 **{ $guild }** 的欢迎与告别配置。
+greeting-preview-sent = 已通过实时渲染管线生成欢迎卡片预览。
+greeting-disabled = 此服务器尚未启用 { $kind } 消息。
+
+# 扩展管理
+mod-lock-applied = 🔒 { $moderator } 已锁定频道 { $channel }（{ $reason }）。
+mod-unlock-applied = 🔓 { $moderator } 已解锁频道 { $channel }（{ $reason }）。
+mod-logs-title = 🛡️ 管理处罚记录 · { $user }（{ $count }）
+mod-logs-empty = 暂未找到 { $user } 的处罚记录。
+mod-no-active-sanction = 未找到 { $user } 当前生效的 { $action } 记录。
+
+# 扩展工单
+ticket-category-saved = 🎫 工单分类 **{ $category }** 已保存。
+ticket-category-deleted = 工单分类 **{ $category }** 已删除。
+ticket-category-not-found = 未找到工单分类 **{ $category }**。
+ticket-duplicate-active = 你在 **{ $category }** 已有进行中的工单（#{ $ticket }）。
+ticket-list-title = 🎫 工单总览（{ $count }）
+ticket-list-empty = 没有符合条件的工单。
+ticket-notes-title = 📝 内部备注 · #{ $ticket }（{ $count }）
+ticket-notes-empty = 工单 #{ $ticket } 暂无内部备注。
+ticket-transcript-dm = 📦 已附上 **{ $guild }** 工单 #{ $ticket } 的压缩聊天记录档案。
+ticket-btn-claim = 接单处理
+ticket-btn-unclaim = 取消认领
+ticket-btn-close = 关闭工单
+ticket-btn-reopen = 重新开启
+ticket-btn-transcript = 导出记录
+
+# 趣味与审计
+fun-dice-rolled = 🎲 投掷 d{ $sides } 结果 -> **{ $result }**
+fun-8ball-answer = 🎱 宇宙占卜球回答：**{ $answer }**
+audit-log-title = 📋 审计事件 · { $action }

@@ -402,3 +402,158 @@ impl ClockPort for SystemClock {
         i64::try_from(millis).unwrap_or(i64::MAX)
     }
 }
+
+/// Structured audit event persisted locally and mirrored to Supabase `audit_logs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLogEntry {
+    /// Monotonic event ID (`id` stored as signed bitcast/positive `i64`).
+    pub id: u64,
+    /// Owning guild ID.
+    pub guild_id: GuildId,
+    /// Structured event category (for example `"mod.ban"`, `"ticket.close"`, `"voice.join"`).
+    pub kind: String,
+    /// Actor user ID when known.
+    pub actor_id: Option<UserId>,
+    /// Target user ID when applicable.
+    pub target_user_id: Option<UserId>,
+    /// Related channel ID when applicable.
+    pub channel_id: Option<ChannelId>,
+    /// Concise human-readable event summary.
+    pub summary: String,
+    /// Optional structured JSON details payload.
+    pub details_json: Option<String>,
+    /// Event timestamp (UTC epoch ms).
+    pub created_at_epoch_ms: i64,
+}
+
+/// Guild-scoped structured audit log repository.
+pub trait AuditLogRepo: Send + Sync {
+    /// Persists an [`AuditLogEntry`] atomically with its outbox record.
+    fn record_audit_log<'a>(
+        &'a self,
+        entry: &'a AuditLogEntry,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    /// Lists up to `limit` recent [`AuditLogEntry`] rows for `guild_id` (`created_at DESC, id DESC`).
+    fn list_audit_logs(
+        &self,
+        guild_id: GuildId,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<AuditLogEntry>, AppError>>;
+}
+
+/// Metadata for a Discord message attachment preserved inside HTML transcripts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedAttachment {
+    /// Original attachment filename.
+    pub filename: String,
+    /// Source Discord CDN URL metadata (not cloned into Storage).
+    pub url: String,
+    /// Attachment byte length.
+    pub size_bytes: u64,
+}
+
+/// Archived Discord message snapshot for self-contained HTML transcript rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedMessage {
+    /// Discord message snowflake ID.
+    pub id: MessageId,
+    /// Author user ID.
+    pub author_id: UserId,
+    /// Author display tag or username at archival time.
+    pub author_name: String,
+    /// Whether author was a bot account.
+    pub author_is_bot: bool,
+    /// Message text content.
+    pub content: String,
+    /// Timestamp in UTC epoch milliseconds.
+    pub created_at_epoch_ms: i64,
+    /// Attached file metadata links.
+    pub attachments: Vec<ArchivedAttachment>,
+}
+
+/// Rich Components V2 card and file delivery boundary over Discord REST.
+pub trait CardDeliveryPort: Send + Sync {
+    /// Sends a rendered visual card (`card.webp` or `card.png`) inside a V2 `Container` + `MediaGallery`.
+    fn send_rendered_card<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        title: Option<&'a str>,
+        body: &'a str,
+        card: &'a RenderedCard,
+        description: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<MessageId, AppError>>;
+
+    /// Sends a Components V2 container with an attached file (`FileDisplay`) to a guild channel.
+    fn send_v2_file<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        summary_markdown: &'a str,
+        filename: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<MessageId, AppError>>;
+
+    /// Sends a direct message with an attached file (`FileDisplay`) in Components V2.
+    fn send_dm_v2_file<'a>(
+        &'a self,
+        user_id: UserId,
+        summary_markdown: &'a str,
+        filename: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+}
+
+/// Parameters for creating a private guild support ticket channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreateTicketChannelParams<'a> {
+    /// Guild owning the new ticket channel.
+    pub guild_id: GuildId,
+    /// Optional Discord category (`ChannelType::GuildCategory`) parent ID.
+    pub parent_category_id: Option<ChannelId>,
+    /// Discord text channel name (`ticket-0001`, `subticket-...`).
+    pub channel_name: &'a str,
+    /// Optional channel topic string.
+    pub topic: Option<&'a str>,
+    /// Ticket requester user granted read/write access.
+    pub author_id: UserId,
+    /// Staff roles granted read/write + `MANAGE_MESSAGES`.
+    pub staff_role_ids: &'a [RoleId],
+    /// Discord audit-log reason string.
+    pub reason: &'a str,
+}
+
+/// Channel permission lock, private ticket channel lifecycle, and history archival boundary.
+pub trait TicketChannelPort: Send + Sync {
+    /// Locks (`locked = true`) or unlocks (`locked = false`) `@everyone` `SEND_MESSAGES` in `channel_id`.
+    fn set_channel_locked<'a>(
+        &'a self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        locked: bool,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    /// Creates a private guild text channel under optional `parent_category_id` granting
+    /// view/send access to `author_id` and `staff_role_ids` while denying `@everyone`.
+    fn create_ticket_channel<'a>(
+        &'a self,
+        params: CreateTicketChannelParams<'a>,
+    ) -> BoxFuture<'a, Result<ChannelId, AppError>>;
+
+    /// Deletes a guild channel cleanly (used on confirmed ticket deletion/close cleanup).
+    fn delete_channel<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    /// Checks whether `channel_id` still exists on Discord (`Ok(false)` on 404).
+    fn channel_exists(&self, channel_id: ChannelId) -> BoxFuture<'_, Result<bool, AppError>>;
+
+    /// Fetches up to `limit` chronological messages from `channel_id` for transcript generation.
+    fn fetch_recent_messages(
+        &self,
+        channel_id: ChannelId,
+        limit: u16,
+    ) -> BoxFuture<'_, Result<Vec<ArchivedMessage>, AppError>>;
+}

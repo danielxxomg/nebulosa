@@ -148,3 +148,36 @@ help-module-mod = モデレーション
 help-module-ticket = チケット
 help-module-economy = 経済とXP
 help-module-fun = お楽しみ
+
+# 挨拶とプレビュー
+greeting-config-saved = **{ $guild }** の挨拶設定を更新しました。
+greeting-preview-sent = 本番用パイプラインで挨拶カードのプレビューを生成しました。
+greeting-disabled = このサーバーでは { $kind } メッセージが無効になっています。
+
+# モデレーション拡張
+mod-lock-applied = 🔒 { $moderator } が { $channel } をロックしました ({ $reason })。
+mod-unlock-applied = 🔓 { $moderator } が { $channel } のロックを解除しました ({ $reason })。
+mod-logs-title = 🛡️ モデレーション履歴 · { $user } ({ $count })
+mod-logs-empty = { $user } の処罰履歴はまだありません。
+mod-no-active-sanction = { $user } に有効な { $action } は見つかりませんでした。
+
+# チケット拡張
+ticket-category-saved = 🎫 チケットカテゴリ **{ $category }** を保存しました。
+ticket-category-deleted = チケットカテゴリ **{ $category }** を削除しました。
+ticket-category-not-found = チケットカテゴリ **{ $category }** が見つかりません。
+ticket-duplicate-active = **{ $category }** には既に有効なチケット (#{ $ticket }) があります。
+ticket-list-title = 🎫 チケット一覧 ({ $count })
+ticket-list-empty = 条件に一致するチケットはありません。
+ticket-notes-title = 📝 スタッフメモ · #{ $ticket } ({ $count })
+ticket-notes-empty = チケット #{ $ticket } に内部メモはありません。
+ticket-transcript-dm = 📦 **{ $guild }** のチケット #{ $ticket } の圧縮ログを添付しました。
+ticket-btn-claim = 担当する
+ticket-btn-unclaim = 担当解除
+ticket-btn-close = 閉じる
+ticket-btn-reopen = 再開する
+ticket-btn-transcript = ログ保存
+
+# お楽しみと監査
+fun-dice-rolled = 🎲 d{ $sides } の出目 -> **{ $result }**
+fun-8ball-answer = 🎱 コズミック8ボールの答え: **{ $answer }**
+audit-log-title = 📋 監査イベント · { $action }

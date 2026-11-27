@@ -18,13 +18,14 @@ pub use config::{
 pub use economy::{
     BananaRoll, BananaVariant, DAILY_COOLDOWN_MS, DAILY_GRACE_WINDOW_MS, DailyClaimResult,
     LeaderboardEntry, LeaderboardKey, LeaderboardSort, MAX_STREAK_BONUS_DAYS, MemberEconomy,
-    compare_leaderboard_entries, compute_rank, sort_leaderboard,
+    compare_leaderboard_entries, compute_rank, evaluate_level_from_xp, sort_leaderboard,
+    xp_progress_percent, xp_required_for_level,
 };
 pub use i18n::Locale;
 pub use ids::{CategoryId, ChannelId, GuildId, InfractionId, MessageId, RoleId, TicketId, UserId};
 pub use moderation::{
-    Infraction, InfractionKind, active_warn_count, deactivate_active_mutes,
-    deactivate_latest_active_warn,
+    Infraction, InfractionKind, active_warn_count, deactivate_active_bans,
+    deactivate_active_by_kinds, deactivate_active_mutes, deactivate_latest_active_warn,
 };
 pub use outbox::{OutboxEntity, OutboxOp, OutboxRecord};
 pub use rbac::{

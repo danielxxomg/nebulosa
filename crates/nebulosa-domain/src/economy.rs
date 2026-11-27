@@ -127,6 +127,58 @@ impl MemberEconomy {
             streak_reset,
         })
     }
+
+    /// Adds `xp_gain` to this member, updates `level` using `base_xp`, records `now_ms`,
+    /// and returns `Some(new_level)` whenever one or more levels were gained.
+    pub fn award_xp(&mut self, xp_gain: u64, base_xp: u64, now_ms: i64) -> Option<u32> {
+        let previous_level = self.level;
+        self.xp = self.xp.saturating_add(xp_gain);
+        self.last_xp_epoch_ms = Some(now_ms);
+        self.updated_at_epoch_ms = now_ms;
+        let next_level = evaluate_level_from_xp(self.xp, base_xp).max(previous_level);
+        self.level = next_level;
+        (next_level > previous_level).then_some(next_level)
+    }
+}
+
+/// Cumulative XP required to reach `level` under triangular scaling (`base_xp * L * (L + 1) / 2`).
+#[must_use]
+pub fn xp_required_for_level(level: u32, base_xp: u64) -> u64 {
+    let base = base_xp.max(1);
+    let lvl = u64::from(level);
+    let next = lvl.saturating_add(1);
+    base.saturating_mul(lvl.saturating_mul(next) / 2)
+}
+
+/// Computes the highest level unlocked at cumulative `xp` (`level 1` starts at `base_xp`).
+#[must_use]
+pub fn evaluate_level_from_xp(xp: u64, base_xp: u64) -> u32 {
+    let base = base_xp.max(1);
+    let mut level = 0_u32;
+    while let Some(next) = level.checked_add(1) {
+        if xp < xp_required_for_level(next, base) {
+            break;
+        }
+        level = next;
+        if level >= 10_000 {
+            break;
+        }
+    }
+    level
+}
+
+/// Computes level progress percentage in `[0.0, 100.0]` for Rank cards.
+#[must_use]
+#[expect(clippy::cast_precision_loss)]
+pub fn xp_progress_percent(level: u32, xp: u64, base_xp: u64) -> f32 {
+    if xp == 0 {
+        return 8.0;
+    }
+    let floor = xp_required_for_level(level, base_xp);
+    let ceil = xp_required_for_level(level.saturating_add(1), base_xp);
+    let span = ceil.saturating_sub(floor).max(1);
+    let gained = xp.saturating_sub(floor).min(span);
+    ((gained as f32 / span as f32) * 100.0).clamp(10.0, 100.0)
 }
 
 /// Metric used to sort a guild leaderboard.
@@ -478,5 +530,29 @@ mod tests {
 
         let seeded = BananaRoll::from_seed(42);
         assert!((5..=30).contains(&seeded.length_cm));
+    }
+
+    #[test]
+    fn xp_curve_and_level_up_progression_stay_consistent() -> Result<(), DomainError> {
+        let mut econ = MemberEconomy::new(GuildId::new(1)?, UserId::new(2)?, 0);
+        assert_eq!(xp_required_for_level(0, 100), 0);
+        assert_eq!(xp_required_for_level(1, 100), 100);
+        assert_eq!(xp_required_for_level(2, 100), 300);
+        assert_eq!(xp_required_for_level(3, 100), 600);
+        assert_eq!(evaluate_level_from_xp(99, 100), 0);
+        assert_eq!(evaluate_level_from_xp(100, 100), 1);
+        assert_eq!(evaluate_level_from_xp(299, 100), 1);
+        assert_eq!(evaluate_level_from_xp(300, 100), 2);
+
+        assert_eq!(econ.award_xp(50, 100, 1_000), None);
+        assert_eq!(econ.level, 0);
+        assert_eq!(econ.award_xp(50, 100, 2_000), Some(1));
+        assert_eq!(econ.level, 1);
+        assert_eq!(econ.last_xp_epoch_ms, Some(2_000));
+        assert_eq!(econ.award_xp(500, 100, 3_000), Some(3));
+        assert_eq!(econ.level, 3);
+        let pct = xp_progress_percent(3, 600, 100);
+        assert!((10.0..=100.0).contains(&pct));
+        Ok(())
     }
 }

@@ -148,3 +148,36 @@ help-module-mod = Moderation
 help-module-ticket = Tickets
 help-module-economy = Economy & XP
 help-module-fun = Fun
+
+# Greetings & Previews
+greeting-config-saved = Greeting configuration updated for **{ $guild }**.
+greeting-preview-sent = Preview rendered through the live greeting pipeline.
+greeting-disabled = { $kind } greeting messages are disabled in this server.
+
+# Extended Moderation
+mod-lock-applied = 🔒 Channel { $channel } locked by { $moderator } ({ $reason }).
+mod-unlock-applied = 🔓 Channel { $channel } unlocked by { $moderator } ({ $reason }).
+mod-logs-title = 🛡️ Moderation History · { $user } ({ $count })
+mod-logs-empty = No moderation infractions recorded for { $user }.
+mod-no-active-sanction = No active { $action } found for { $user }.
+
+# Extended Tickets
+ticket-category-saved = 🎫 Ticket category **{ $category }** saved.
+ticket-category-deleted = Ticket category **{ $category }** removed.
+ticket-category-not-found = Ticket category **{ $category }** was not found.
+ticket-duplicate-active = You already have an active ticket in **{ $category }** (#{ $ticket }).
+ticket-list-title = 🎫 Tickets Overview ({ $count })
+ticket-list-empty = No matching tickets found.
+ticket-notes-title = 📝 Internal Staff Notes · #{ $ticket } ({ $count })
+ticket-notes-empty = No internal notes recorded for ticket #{ $ticket }.
+ticket-transcript-dm = 📦 Compressed transcript archive attached for ticket #{ $ticket } in **{ $guild }**.
+ticket-btn-claim = Claim
+ticket-btn-unclaim = Unclaim
+ticket-btn-close = Close
+ticket-btn-reopen = Reopen
+ticket-btn-transcript = Transcript
+
+# Fun & Audit
+fun-dice-rolled = 🎲 Rolled a d{ $sides } -> **{ $result }**
+fun-8ball-answer = 🎱 Cosmic 8-Ball says: **{ $answer }**
+audit-log-title = 📋 Audit Event · { $action }

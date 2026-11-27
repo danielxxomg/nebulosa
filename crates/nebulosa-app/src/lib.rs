@@ -1,10 +1,15 @@
 //! Application use cases, outbound ports, L1 caching, and Fluent i18n setup.
 
+pub mod audit;
 pub mod cache;
 pub mod config_service;
+pub mod economy_fun;
+pub mod greetings;
 pub mod help;
 pub mod i18n;
+pub mod moderation;
 pub mod ports;
+pub mod tickets;
 
 use moka::future::Cache;
 use nebulosa_domain::{DomainError, GuildId, Locale};
@@ -16,9 +21,10 @@ pub use fluent::{FluentArgs, FluentValue};
 pub use help::{CommandAvailability, HelpCatalog, HelpEntry, HelpModule, LocalizedText};
 pub use i18n::{Translator, build_fluent_bundle};
 pub use ports::{
-    BoxFuture, CardFormat, CardKind, CardRenderPort, CardRenderRequest, ClockPort,
+    ArchivedAttachment, ArchivedMessage, AuditLogEntry, AuditLogRepo, BoxFuture, CardDeliveryPort,
+    CardFormat, CardKind, CardRenderPort, CardRenderRequest, ClockPort, CreateTicketChannelParams,
     DiscordGatewayPort, EconomyRepo, GuildConfigRepo, ModerationRepo, OutboxRepo, RenderedCard,
-    RendererPort, StoragePort, SystemClock, TicketRepo, TranscriptStore,
+    RendererPort, StoragePort, SystemClock, TicketChannelPort, TicketRepo, TranscriptStore,
 };
 
 /// Application-layer boundary errors across use cases and driven ports.

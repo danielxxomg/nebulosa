@@ -224,6 +224,12 @@ fn sample_args() -> FluentArgs<'static> {
     args.set("policy", "admin_or_manage");
     args.set("missing", "MANAGE_ROLES");
     args.set("command", "setup");
+    args.set("kind", "welcome");
+    args.set("channel", "#general");
+    args.set("moderator", "NebulosaMod");
+    args.set("sides", 20);
+    args.set("result", 18);
+    args.set("answer", "Cosmic alignment says yes");
     args
 }
 

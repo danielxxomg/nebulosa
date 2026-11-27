@@ -168,6 +168,24 @@ pub fn deactivate_latest_active_warn(
     Ok(infractions[idx].id)
 }
 
+/// Deactivates all active infractions matching any kind in `kinds` for `target_user_id`.
+pub fn deactivate_active_by_kinds(
+    infractions: &mut [Infraction],
+    target_user_id: UserId,
+    kinds: &[InfractionKind],
+    moderator_id: UserId,
+    now_ms: i64,
+) -> Vec<InfractionId> {
+    let mut deactivated = Vec::new();
+    for inf in infractions.iter_mut() {
+        if inf.active && inf.target_user_id == target_user_id && kinds.contains(&inf.kind) {
+            inf.deactivate(Some(moderator_id), now_ms);
+            deactivated.push(inf.id);
+        }
+    }
+    deactivated
+}
+
 /// Deactivates all active `Mute` rows for `target_user_id` and returns their IDs.
 pub fn deactivate_active_mutes(
     infractions: &mut [Infraction],
@@ -175,14 +193,29 @@ pub fn deactivate_active_mutes(
     moderator_id: UserId,
     now_ms: i64,
 ) -> Vec<InfractionId> {
-    let mut deactivated = Vec::new();
-    for inf in infractions.iter_mut() {
-        if inf.active && inf.kind == InfractionKind::Mute && inf.target_user_id == target_user_id {
-            inf.deactivate(Some(moderator_id), now_ms);
-            deactivated.push(inf.id);
-        }
-    }
-    deactivated
+    deactivate_active_by_kinds(
+        infractions,
+        target_user_id,
+        &[InfractionKind::Mute],
+        moderator_id,
+        now_ms,
+    )
+}
+
+/// Deactivates all active `Ban` and `Tempban` rows for `target_user_id` and returns their IDs.
+pub fn deactivate_active_bans(
+    infractions: &mut [Infraction],
+    target_user_id: UserId,
+    moderator_id: UserId,
+    now_ms: i64,
+) -> Vec<InfractionId> {
+    deactivate_active_by_kinds(
+        infractions,
+        target_user_id,
+        &[InfractionKind::Ban, InfractionKind::Tempban],
+        moderator_id,
+        now_ms,
+    )
 }
 
 /// Counts currently active warnings for `target_user_id`.

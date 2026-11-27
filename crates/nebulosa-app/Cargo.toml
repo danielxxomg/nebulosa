@@ -14,6 +14,7 @@ fluent-templates.workspace = true
 unic-langid.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+flate2.workspace = true
 
 [lints]
 workspace = true
