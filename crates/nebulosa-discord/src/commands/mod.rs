@@ -86,15 +86,8 @@ pub async fn dispatch_interaction(
                     "setup" => setup::handle_command(interaction, cmd, cache, deps).await,
                     "doctor" => doctor::handle_command(interaction, cache, deps).await,
                     "info" => {
-                        info::handle_command(
-                            interaction,
-                            cmd,
-                            cache,
-                            deps,
-                            default_locale,
-                            shard_count,
-                        )
-                        .await
+                        info::handle_command(interaction, cmd, cache, deps, locale, shard_count)
+                            .await
                     }
                     "help" => help::handle_command(cmd, deps, locale),
                     other => Err(DiscordError::ParseCommand(format!(

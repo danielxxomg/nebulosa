@@ -193,10 +193,9 @@ pub fn handle_autocomplete(
         "UPCOMING",
     );
 
-    let mut matches = deps.help_catalog.search(&query, locale, 25);
-    if let Some(filter) = module_filter {
-        matches.retain(|entry| entry.module == filter);
-    }
+    let matches = deps
+        .help_catalog
+        .search_in_module(&query, locale, module_filter, 25);
 
     let choices: Vec<CommandOptionChoice> = matches
         .into_iter()

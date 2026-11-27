@@ -134,9 +134,15 @@ impl TwilightRestAdapter {
 }
 
 fn build_text_v2_components(text: &str) -> Result<Vec<Component>, AppError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Domain(DomainError::Validation(
+            "message text cannot be empty".to_owned(),
+        )));
+    }
     let container = ContainerBuilder::new()
         .accent_color(Some(NEBULOSA_ACCENT_COLOR))
-        .component(TextDisplayBuilder::new(truncate_chars(text, 2_000)).build())
+        .component(TextDisplayBuilder::new(truncate_chars(trimmed, 2_000)).build())
         .build();
     let components = vec![Component::Container(container)];
     validate_v2_components(&components).map_err(|err| AppError::Discord(err.to_string()))?;

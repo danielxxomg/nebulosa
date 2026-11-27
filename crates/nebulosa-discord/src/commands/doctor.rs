@@ -152,10 +152,11 @@ pub fn build_doctor_components(
         "Live server telemetry, storage status, renderer status, and permission preflight.",
     );
 
+    let safe_guild = truncate_chars(guild_name, 100);
     let issues_count = count_module_warnings(config).saturating_add(preflight.missing_count());
     let telemetry_block = format_doctor_telemetry(
         config,
-        guild_name,
+        &safe_guild,
         storage_backend,
         supports_animated_webp,
         issues_count,

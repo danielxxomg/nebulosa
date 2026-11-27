@@ -149,8 +149,10 @@ pub fn extract_actor_authority(
 
     let effective_perms = if is_guild_owner {
         Permissions::all()
-    } else if let Ok(cached_perms) = cache.permissions().root(tw_user_id, guild_id) {
-        cached_perms
+    } else if let Some(member_perms) = member.permissions {
+        // Discord attaches authoritative interaction-time permissions on guild interactions;
+        // never override them with potentially stale cache entries after a role demotion.
+        member_perms
     } else {
         let everyone_id: Id<RoleMarker> = guild_id.cast();
         if let Some(everyone_role) = cache.role(everyone_id) {
@@ -165,9 +167,9 @@ pub fn extract_actor_authority(
                 everyone_role.permissions,
                 &assigned,
             );
-            calc.root() | member.permissions.unwrap_or(Permissions::empty())
+            calc.root()
         } else {
-            member.permissions.unwrap_or(Permissions::empty())
+            Permissions::empty()
         }
     };
 

@@ -626,6 +626,18 @@ impl HelpCatalog {
     /// multilingual titles/summaries (`es`, `en`, `ja`, `zh-CN`), and search tokens.
     #[must_use]
     pub fn search(&self, query: &str, locale: Locale, limit: usize) -> Vec<&'static HelpEntry> {
+        self.search_in_module(query, locale, None, limit)
+    }
+
+    /// Searches catalog entries filtered optionally by [`HelpModule`] before applying `limit`.
+    #[must_use]
+    pub fn search_in_module(
+        &self,
+        query: &str,
+        locale: Locale,
+        module_filter: Option<HelpModule>,
+        limit: usize,
+    ) -> Vec<&'static HelpEntry> {
         if limit == 0 {
             return Vec::new();
         }
@@ -636,11 +648,13 @@ impl HelpCatalog {
             let mut active: Vec<&'static HelpEntry> = self
                 .entries
                 .iter()
+                .filter(|e| module_filter.is_none_or(|m| e.module == m))
                 .filter(|e| e.availability.is_active())
                 .collect();
             let upcoming: Vec<&'static HelpEntry> = self
                 .entries
                 .iter()
+                .filter(|e| module_filter.is_none_or(|m| e.module == m))
                 .filter(|e| !e.availability.is_active())
                 .collect();
             active.extend(upcoming);
@@ -652,6 +666,7 @@ impl HelpCatalog {
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, entry)| module_filter.is_none_or(|m| entry.module == m))
             .filter_map(|(idx, entry)| {
                 score_entry(entry, &needle, locale).map(|score| (score, idx, entry))
             })
@@ -667,7 +682,21 @@ impl HelpCatalog {
 }
 
 fn normalize_query(raw: &str) -> String {
-    raw.trim().trim_start_matches('/').to_lowercase()
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    cleaned.trim().trim_start_matches('/').to_lowercase()
 }
 
 fn score_entry(entry: &HelpEntry, needle: &str, locale: Locale) -> Option<u16> {

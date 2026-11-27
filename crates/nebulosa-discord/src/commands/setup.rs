@@ -339,6 +339,7 @@ pub fn build_setup_dashboard_components(
     translator: &Translator,
 ) -> Result<Vec<Component>, DiscordError> {
     let loc = config.locale;
+    let safe_guild = truncate_chars(guild_name, 100);
     let title = tr(
         translator,
         loc,
@@ -347,13 +348,13 @@ pub fn build_setup_dashboard_components(
         "Nebulosa Control Center",
     );
     let mut sub_args = FluentArgs::new();
-    sub_args.set("guild", guild_name);
+    sub_args.set("guild", safe_guild.as_str());
     let subtitle = tr(
         translator,
         loc,
         "setup-subtitle",
         Some(&sub_args),
-        guild_name,
+        &safe_guild,
     );
 
     let header = SectionBuilder::new(
@@ -659,7 +660,7 @@ pub(crate) fn resolve_guild_name(
 ) -> String {
     cache.guild(guild_id).map_or_else(
         || format!("Guild {}", guild_id.get()),
-        |g| g.name().to_owned(),
+        |g| truncate_chars(g.name(), 100),
     )
 }
 
