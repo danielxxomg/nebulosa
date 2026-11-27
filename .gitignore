@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock.bak
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Local Databases (Turso / SQLite)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+/data/
+
+# Archify generated scratch/explainer cache (generated on-demand only)
+.archify/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
