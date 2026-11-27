@@ -312,7 +312,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
         id: "config",
         command: "/config",
         module: HelpModule::Config,
-        availability: CommandAvailability::Upcoming { phase: "Phase 4+" },
+        availability: CommandAvailability::Upcoming { phase: "v1.1" },
         aliases: &[
             "settings",
             "thresholds",
@@ -347,9 +347,9 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         id: "greeting",
-        command: "/welcome · /goodbye",
+        command: "/greeting",
         module: HelpModule::Greeting,
-        availability: CommandAvailability::Upcoming { phase: "Phase 4" },
+        availability: CommandAvailability::Active,
         aliases: &[
             "welcome",
             "goodbye",
@@ -371,7 +371,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
             ja: "入退室時のアニメーションWebP/PNGカードとdry_runプレビューを提供します。",
             zh_cn: "成员加入与离开时发送动态 WebP/PNG 视觉卡片并支持 dry_run 预览。",
         },
-        usage: "/setup welcome:true | upcoming Phase 4 dry_run",
+        usage: "/greeting <config|preview>",
         search_tokens: &[
             "welcome",
             "goodbye",
@@ -389,7 +389,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
         id: "mod",
         command: "/mod",
         module: HelpModule::Moderation,
-        availability: CommandAvailability::Upcoming { phase: "Phase 5" },
+        availability: CommandAvailability::Active,
         aliases: &[
             "moderation",
             "moderacion",
@@ -436,7 +436,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
         id: "ticket",
         command: "/ticket",
         module: HelpModule::Tickets,
-        availability: CommandAvailability::Upcoming { phase: "Phase 6" },
+        availability: CommandAvailability::Active,
         aliases: &[
             "tickets",
             "support",
@@ -477,7 +477,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
         id: "economy",
         command: "/economy",
         module: HelpModule::Economy,
-        availability: CommandAvailability::Upcoming { phase: "Phase 7" },
+        availability: CommandAvailability::Active,
         aliases: &[
             "daily",
             "coins",
@@ -520,7 +520,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
         id: "fun",
         command: "/fun",
         module: HelpModule::Fun,
-        availability: CommandAvailability::Upcoming { phase: "Phase 7" },
+        availability: CommandAvailability::Active,
         aliases: &[
             "banana",
             "dice",
@@ -770,7 +770,9 @@ mod tests {
         }
         assert_eq!(present_modules.len(), 7);
 
-        for active_id in ["setup", "doctor", "info", "help"] {
+        for active_id in [
+            "setup", "doctor", "info", "help", "greeting", "mod", "ticket", "economy", "fun",
+        ] {
             let entry = catalog.resolve(active_id);
             assert!(entry.is_some(), "missing active command {active_id}");
             if let Some(entry) = entry {
@@ -778,12 +780,10 @@ mod tests {
             }
         }
 
-        for upcoming_id in ["mod", "ticket", "economy", "fun"] {
-            let entry = catalog.resolve(upcoming_id);
-            assert!(entry.is_some(), "missing upcoming module {upcoming_id}");
-            if let Some(entry) = entry {
-                assert!(!entry.availability.is_active());
-            }
+        if let Some(config_entry) = catalog.resolve("config") {
+            assert!(!config_entry.availability.is_active());
+        } else {
+            panic!("missing upcoming config module entry");
         }
     }
 

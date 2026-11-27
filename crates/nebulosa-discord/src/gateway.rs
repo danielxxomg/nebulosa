@@ -4,6 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nebulosa_app::greetings::GreetingQueue;
+use nebulosa_app::{ClockPort as _, SystemClock};
+use nebulosa_domain::{ChannelId, GuildId};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
@@ -16,10 +19,18 @@ use twilight_model::application::command::Command;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{ApplicationMarker, GuildMarker};
 
-use crate::commands::{dispatch_interaction, registered_commands};
+use crate::audit_pipeline::{
+    BanAuditEvent, ChannelAuditEvent, RoleAuditEvent, VoiceStateTracker, handle_ban_audit_event,
+    handle_channel_audit_event, handle_role_audit_event, handle_voice_state_update,
+};
+use crate::commands::greeting::{
+    MemberGreetingEvent, build_greeting_service, dispatch_member_greeting,
+};
+use crate::commands::{dispatch_interaction, economy, moderation, registered_commands, ticket};
 use crate::{BotDependencies, DiscordError, DiscordRuntimeConfig, TwilightRestAdapter};
 
 const SHARD_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Minimal gateway intents required by Nebulosa across core, welcome, moderation,
 /// tickets, XP, and voice audit modules.
@@ -27,6 +38,7 @@ const SHARD_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 pub const fn required_intents() -> Intents {
     Intents::GUILDS
         .union(Intents::GUILD_MEMBERS)
+        .union(Intents::GUILD_MODERATION)
         .union(Intents::GUILD_MESSAGES)
         .union(Intents::GUILD_VOICE_STATES)
 }
@@ -38,6 +50,8 @@ pub const fn wanted_event_flags() -> EventTypeFlags {
         .union(EventTypeFlags::GUILD_CREATE)
         .union(EventTypeFlags::GUILD_UPDATE)
         .union(EventTypeFlags::GUILD_DELETE)
+        .union(EventTypeFlags::BAN_ADD)
+        .union(EventTypeFlags::BAN_REMOVE)
         .union(EventTypeFlags::ROLE_CREATE)
         .union(EventTypeFlags::ROLE_UPDATE)
         .union(EventTypeFlags::ROLE_DELETE)
@@ -100,6 +114,8 @@ pub struct DiscordBot {
     deps: BotDependencies,
     http: Arc<HttpClient>,
     cache: Arc<DefaultInMemoryCache>,
+    voice_tracker: Arc<VoiceStateTracker>,
+    greeting_queue: Option<GreetingQueue>,
 }
 
 impl fmt::Debug for DiscordBot {
@@ -132,6 +148,8 @@ impl DiscordBot {
             deps,
             http,
             cache: Arc::new(default_cache()),
+            voice_tracker: Arc::new(VoiceStateTracker::new()),
+            greeting_queue: None,
         }
     }
 
@@ -153,7 +171,7 @@ impl DiscordBot {
     /// # Errors
     ///
     /// Returns [`DiscordError`] if command sync or Gateway initialization fails.
-    pub async fn run(self, shutdown: watch::Receiver<bool>) -> Result<(), DiscordError> {
+    pub async fn run(mut self, shutdown: watch::Receiver<bool>) -> Result<(), DiscordError> {
         let app_id = Id::new(self.config.application_id.get());
         let dev_gid = self.config.dev_guild_id.map(|g| Id::new(g.get()));
         let commands = registered_commands();
@@ -163,6 +181,20 @@ impl DiscordBot {
             command_count = commands.len(),
             scope = if dev_gid.is_some() { "guild" } else { "global" },
             "synced clean Discord slash command tree"
+        );
+
+        let greeting_svc = Arc::new(build_greeting_service(&self.deps));
+        self.greeting_queue = Some(GreetingQueue::spawn_default(greeting_svc)?);
+        let expiry_handle = moderation::spawn_expiry_reaper(
+            self.deps.clone(),
+            BACKGROUND_SWEEP_INTERVAL,
+            shutdown.clone(),
+        );
+        let ticket_maint_handle = ticket::spawn_ticket_maintenance(
+            self.deps.clone(),
+            Arc::clone(&self.cache),
+            BACKGROUND_SWEEP_INTERVAL,
+            shutdown.clone(),
         );
 
         let gw_info = self
@@ -209,6 +241,9 @@ impl DiscordBot {
                 tracing::warn!(error = %err, "shard task exited with join error");
             }
         }
+        drop(self.greeting_queue.take());
+        let _ = expiry_handle.await;
+        let _ = ticket_maint_handle.await;
         Ok(())
     }
 }
@@ -306,6 +341,117 @@ fn handle_gateway_event(
                 }
             });
         }
+        Event::MemberAdd(ev) => {
+            let bot_clone = bot.clone();
+            tokio::spawn(async move {
+                if let Err(err) = dispatch_member_greeting(
+                    MemberGreetingEvent::Add(&ev),
+                    &bot_clone.cache,
+                    &bot_clone.deps,
+                    bot_clone.greeting_queue.as_ref(),
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "welcome greeting dispatch failed");
+                }
+            });
+        }
+        Event::MemberRemove(ev) => {
+            let bot_clone = bot.clone();
+            tokio::spawn(async move {
+                if let Err(err) = dispatch_member_greeting(
+                    MemberGreetingEvent::Remove(&ev),
+                    &bot_clone.cache,
+                    &bot_clone.deps,
+                    bot_clone.greeting_queue.as_ref(),
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "goodbye greeting dispatch failed");
+                }
+            });
+        }
+        Event::MessageCreate(msg) => {
+            if msg.guild_id.is_some() && !msg.author.bot {
+                let bot_clone = bot.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        economy::handle_message_xp(&msg, &bot_clone.cache, &bot_clone.deps).await
+                    {
+                        tracing::warn!(error = %err, "passive message XP handler failed");
+                    }
+                    if let Some(tw_gid) = msg.guild_id
+                        && let (Ok(gid), Ok(cid), Ok(svc)) = (
+                            GuildId::new(tw_gid.get()),
+                            ChannelId::new(msg.channel_id.get()),
+                            ticket::build_ticket_service(&bot_clone.deps),
+                        )
+                        && let Err(err) = svc
+                            .touch_activity(gid, cid, SystemClock.now_epoch_ms())
+                            .await
+                    {
+                        tracing::warn!(error = %err, "ticket touch_activity failed");
+                    }
+                });
+            }
+        }
+        Event::VoiceStateUpdate(ev) => {
+            let bot_clone = bot.clone();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    handle_voice_state_update(&ev, &bot_clone.voice_tracker, &bot_clone.deps).await
+                {
+                    tracing::warn!(error = %err, "voice state audit handler failed");
+                }
+            });
+        }
+        other => spawn_audit_gateway_event(other, bot),
+    }
+}
+
+fn spawn_audit_gateway_event(event: Event, bot: &DiscordBot) {
+    let deps = bot.deps.clone();
+    match event {
+        Event::ChannelCreate(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_channel_audit_event(ChannelAuditEvent::Create(&ev), &deps).await;
+            });
+        }
+        Event::ChannelUpdate(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_channel_audit_event(ChannelAuditEvent::Update(&ev), &deps).await;
+            });
+        }
+        Event::ChannelDelete(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_channel_audit_event(ChannelAuditEvent::Delete(&ev), &deps).await;
+            });
+        }
+        Event::RoleCreate(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_role_audit_event(RoleAuditEvent::Create(&ev), &deps).await;
+            });
+        }
+        Event::RoleUpdate(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_role_audit_event(RoleAuditEvent::Update(&ev), &deps).await;
+            });
+        }
+        Event::RoleDelete(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_role_audit_event(RoleAuditEvent::Delete(&ev), &deps).await;
+            });
+        }
+        Event::BanAdd(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_ban_audit_event(BanAuditEvent::Add(&ev), &deps).await;
+            });
+        }
+        Event::BanRemove(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_ban_audit_event(BanAuditEvent::Remove(&ev), &deps).await;
+            });
+        }
         _ => {}
     }
 }
@@ -323,6 +469,7 @@ mod tests {
         let intents = required_intents();
         assert!(intents.contains(Intents::GUILDS));
         assert!(intents.contains(Intents::GUILD_MEMBERS));
+        assert!(intents.contains(Intents::GUILD_MODERATION));
         assert!(intents.contains(Intents::GUILD_MESSAGES));
         assert!(intents.contains(Intents::GUILD_VOICE_STATES));
         assert!(!intents.contains(Intents::GUILD_PRESENCES));
@@ -331,6 +478,7 @@ mod tests {
         let flags = wanted_event_flags();
         assert!(flags.contains(EventTypeFlags::INTERACTION_CREATE));
         assert!(flags.contains(EventTypeFlags::GUILD_CREATE));
+        assert!(flags.contains(EventTypeFlags::BAN_ADD));
         assert!(flags.contains(EventTypeFlags::MEMBER_ADD));
         assert!(!flags.contains(EventTypeFlags::TYPING_START));
         assert!(!flags.contains(EventTypeFlags::PRESENCE_UPDATE));
@@ -360,7 +508,7 @@ mod tests {
             .ratelimiter(None)
             .build();
         let commands = registered_commands();
-        assert_eq!(commands.len(), 4);
+        assert_eq!(commands.len(), 9);
 
         sync_command_tree(&http, Id::new(111), Some(Id::new(222)), &commands).await?;
         sync_command_tree(&http, Id::new(111), None, &commands).await?;

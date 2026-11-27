@@ -47,6 +47,11 @@ pub fn registered_commands() -> Vec<Command> {
         doctor::DoctorCommand::create_command().into(),
         info::InfoCommand::create_command().into(),
         help::HelpCommand::create_command().into(),
+        greeting::create_command(),
+        moderation::create_command(),
+        ticket::create_command(),
+        economy::create_command(),
+        fun::create_command(),
     ]
 }
 
@@ -95,6 +100,11 @@ pub async fn dispatch_interaction(
                             .await
                     }
                     "help" => help::handle_command(cmd, deps, locale),
+                    "greeting" => greeting::handle_interaction(interaction, cmd, cache, deps).await,
+                    "mod" => moderation::handle_interaction(interaction, cmd, cache, deps).await,
+                    "ticket" => ticket::handle_interaction(interaction, cmd, cache, deps).await,
+                    "economy" => economy::handle_interaction(interaction, cmd, cache, deps).await,
+                    "fun" => fun::handle_interaction(interaction, cmd, cache, deps).await,
                     other => Err(DiscordError::ParseCommand(format!(
                         "unknown slash command `{other}`"
                     ))),
@@ -129,8 +139,25 @@ pub async fn dispatch_interaction(
                     CID_SETUP_HELP | CID_HELP_SELECT | CID_HELP_OVERVIEW => {
                         help::handle_component(comp, deps, locale)
                     }
+                    id if id.starts_with(ticket::CID_TICKET_PREFIX) => {
+                        ticket::handle_component(interaction, comp, cache, deps).await
+                    }
+                    id if id.starts_with(economy::CID_ECONOMY_LB_PREFIX) => {
+                        economy::handle_component(interaction, comp, cache, deps).await
+                    }
                     _ => build_stale_component_response(locale, &deps.translator),
                 }
+            } else {
+                build_stale_component_response(locale, &deps.translator)
+            }
+        }
+        InteractionType::ModalSubmit => {
+            if let Some(InteractionData::ModalSubmit(modal)) = interaction.data.as_ref()
+                && modal
+                    .custom_id
+                    .starts_with(ticket::CID_TICKET_MODAL_OPEN_PREFIX)
+            {
+                ticket::handle_modal_submit(interaction, modal, cache, deps).await
             } else {
                 build_stale_component_response(locale, &deps.translator)
             }

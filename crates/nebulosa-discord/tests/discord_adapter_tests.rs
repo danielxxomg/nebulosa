@@ -545,7 +545,12 @@ async fn doctor_renders_diagnostics_and_refreshes_v2() -> Result<(), Box<dyn std
 
     let commands = registered_commands();
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["setup", "doctor", "info", "help"]);
+    assert_eq!(
+        names,
+        vec![
+            "setup", "doctor", "info", "help", "greeting", "mod", "ticket", "economy", "fun"
+        ]
+    );
 
     let doctor_ix = guild_command_interaction(
         3,
@@ -708,6 +713,61 @@ async fn help_autocomplete_and_unknown_custom_id_work() -> Result<(), Box<dyn st
         let comps = data.components.as_ref().ok_or("legacy comps")?;
         validate_v2_components(comps)?;
         assert!(serde_json::to_string(comps)?.contains("/setup"));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_interaction_routes_vertical_commands_and_v2_handlers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (deps, _) = build_deps()?;
+    let cache = seed_guild_cache();
+
+    let fun_ix = guild_command_interaction(
+        4,
+        vec![],
+        "fun",
+        vec![CommandDataOption {
+            name: "dice".to_owned(),
+            value: CommandOptionValue::SubCommand(vec![]),
+        }],
+        None,
+        InteractionType::ApplicationCommand,
+    );
+    let fun_resp = dispatch_interaction(&fun_ix, &cache, &deps, Locale::En, 1).await;
+    let fun_comps = fun_resp
+        .data
+        .as_ref()
+        .and_then(|d| d.components.as_ref())
+        .ok_or("fun components")?;
+    validate_v2_components(fun_comps)?;
+
+    for cmd in ["greeting", "mod", "ticket", "economy"] {
+        let ix = guild_command_interaction(
+            4,
+            vec![],
+            cmd,
+            vec![],
+            None,
+            InteractionType::ApplicationCommand,
+        );
+        let resp = dispatch_interaction(&ix, &cache, &deps, Locale::En, 1).await;
+        let json = serde_json::to_string(&resp)?;
+        assert!(
+            !json.contains("unknown slash command"),
+            "command `{cmd}` was not routed by dispatch_interaction: {json}"
+        );
+    }
+
+    for cid in ["v2:ticket:bar:claim:1", "v2:economy:lb:xp:1"] {
+        let comp_ix = guild_component_interaction(4, vec![], cid, vec![]);
+        let comp_resp = dispatch_interaction(&comp_ix, &cache, &deps, Locale::En, 1).await;
+        let json = serde_json::to_string(&comp_resp)?;
+        assert!(
+            !json.contains("outdated"),
+            "component `{cid}` fell back to stale handler: {json}"
+        );
     }
 
     Ok(())

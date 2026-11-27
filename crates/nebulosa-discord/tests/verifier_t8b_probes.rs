@@ -1135,7 +1135,12 @@ fn t8b_probe_i18n_keys_and_command_tree_parity() -> Result<(), Box<dyn std::erro
 
     let cmds = registered_commands();
     let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["setup", "doctor", "info", "help"]);
+    assert_eq!(
+        names,
+        vec![
+            "setup", "doctor", "info", "help", "greeting", "mod", "ticket", "economy", "fun"
+        ]
+    );
     Ok(())
 }
 
