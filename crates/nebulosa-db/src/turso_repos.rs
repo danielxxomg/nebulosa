@@ -1,7 +1,6 @@
 //! Local Turso implementations for the 6 domain/storage repository ports.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nebulosa_app::{
     AppError, BoxFuture, EconomyRepo, GuildConfigRepo, ModerationRepo, OutboxRepo, TicketRepo,
@@ -24,8 +23,6 @@ use crate::dto::{
 };
 use crate::postgres_sync::TURSO_TRANSCRIPT_RETENTION_SQL;
 use crate::{DbError, DualDbAdapter};
-
-static TRANSCRIPT_TMP_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn db_err_to_app(err: DbError) -> AppError {
     match err {
@@ -1441,21 +1438,23 @@ impl TranscriptStore for DualDbAdapter {
             let gid_i64 = guild_id.to_db_i64();
             let tid_i64 = ticket_id.to_db_i64();
             let blob = html_gzip.to_vec();
-            let temp_seq = TRANSCRIPT_TMP_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
-            let temp_key = format!("pending:{}:{}:{temp_seq}", guild_id.get(), ticket_id.get());
+            let placeholder = OutboxRecord::new(
+                guild_id,
+                OutboxEntity::TranscriptMetadata,
+                "pending",
+                OutboxOp::Upsert,
+                "{}",
+                now_ms,
+            )?;
 
             self.run_immediate_tx(true, move |tx| {
                 Box::pin(async move {
-                    tx.execute(
-                        "INSERT INTO ticket_transcripts \
-                         (guild_id, ticket_id, storage_key, html_gzip, byte_len, created_at_epoch_ms, sync_seq) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                        (gid_i64, tid_i64, temp_key, blob, byte_len, now_ms),
-                    )
-                    .await?;
-                    let row_id = tx.last_insert_rowid();
+                    // Allocate monotonic sync_outbox.seq first so storage_key stays
+                    // strictly above any hydrated sync_seq watermark across rebuilds.
+                    let seq = insert_outbox_tx(tx, &placeholder).await?;
+                    let seq_i64 = u64_to_i64(seq, "sync_seq")?;
                     let storage_key =
-                        format!("transcripts/{}/{}/{row_id}", guild_id.get(), ticket_id.get());
+                        format!("transcripts/{}/{}/{seq}", guild_id.get(), ticket_id.get());
 
                     let payload_json = serde_json::to_string(&TranscriptMetadataOutboxPayload {
                         guild_id: gid_i64,
@@ -1464,19 +1463,34 @@ impl TranscriptStore for DualDbAdapter {
                         byte_len,
                         created_at_epoch_ms: now_ms,
                     })?;
-                    let outbox = OutboxRecord::new(
+                    // Validate final OutboxRecord bounds before persisting.
+                    let _final_outbox = OutboxRecord::new(
                         guild_id,
                         OutboxEntity::TranscriptMetadata,
                         storage_key.clone(),
                         OutboxOp::Upsert,
-                        payload_json,
+                        payload_json.clone(),
                         now_ms,
                     )?;
-                    let seq = insert_outbox_tx(tx, &outbox).await?;
+
                     tx.execute(
-                        "UPDATE ticket_transcripts SET storage_key = ?1, sync_seq = ?2 \
-                         WHERE id = ?3 AND guild_id = ?4",
-                        (storage_key.as_str(), u64_to_i64(seq, "sync_seq")?, row_id, gid_i64),
+                        "INSERT INTO ticket_transcripts \
+                         (guild_id, ticket_id, storage_key, html_gzip, byte_len, created_at_epoch_ms, sync_seq) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        (
+                            gid_i64,
+                            tid_i64,
+                            storage_key.as_str(),
+                            blob,
+                            byte_len,
+                            now_ms,
+                            seq_i64,
+                        ),
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE sync_outbox SET entity_id = ?1, payload_json = ?2 WHERE seq = ?3",
+                        (storage_key.as_str(), payload_json.as_str(), seq_i64),
                     )
                     .await?;
                     Ok(storage_key)

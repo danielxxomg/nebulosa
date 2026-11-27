@@ -162,3 +162,15 @@ CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending
 
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_guild_seq
     ON sync_outbox (guild_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_epoch_ms INTEGER NOT NULL,
+    sync_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_guild_created
+    ON audit_logs (guild_id, created_at_epoch_ms DESC, id DESC);

@@ -97,6 +97,7 @@ async fn migrations_are_idempotent_and_create_all_ten_turso_tables()
         "member_economy",
         "ticket_transcripts",
         "sync_outbox",
+        "audit_logs",
     ] {
         assert!(
             tables.iter().any(|t| t == expected),
@@ -781,5 +782,149 @@ async fn persistence_across_reopen_validation_rollback_and_chunked_mark_synced()
     let worker = reopened.spawn_outbox_worker(nebulosa_db::OutboxWorkerConfig::default(), rx);
     let _ = tx.send(true);
     tokio::time::timeout(Duration::from_secs(2), worker).await??;
+    Ok(())
+}
+
+async fn seed_and_drain_live_pg(
+    cfg: &DbConfig,
+    pool: &sqlx::PgPool,
+    gid: GuildId,
+    uid: UserId,
+    tid: TicketId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mod_id = UserId::new(1_000_002)?;
+    let cat_id = CategoryId::new(10)?;
+    let inf_id = InfractionId::new(200)?;
+
+    let adapter = DualDbAdapter::open(cfg.clone()).await?;
+    let mut guild_cfg = GuildConfig::new(gid);
+    guild_cfg.locale = Locale::Ja;
+    adapter.upsert_guild_config(&guild_cfg).await?;
+
+    let cat = TicketCategory::new(cat_id, gid, "Live Support", None, None, 0, Vec::new())?;
+    adapter.upsert_category(&cat).await?;
+
+    let seq = adapter.next_sequence(gid).await?;
+    let ticket = Ticket::open_root(tid, gid, cat_id, None, uid, seq, "Live test", 10_000)?;
+    adapter.create_ticket(&ticket).await?;
+
+    let note = TicketNote::new(1, tid, gid, mod_id, "Live note", 0, 11_000)?;
+    adapter.add_note(&note).await?;
+
+    let inf = Infraction::issue(
+        inf_id,
+        gid,
+        uid,
+        mod_id,
+        InfractionKind::Warn,
+        "Live warn",
+        None,
+        12_000,
+    )?;
+    adapter.record_infraction(&inf).await?;
+
+    let mut econ = MemberEconomy::new(gid, uid, 13_000);
+    econ.level = u32::MAX;
+    econ.daily_streak = u32::MAX;
+    adapter.upsert_member_economy(&econ).await?;
+
+    let key = adapter
+        .save_compressed_html(gid, tid, b"live-transcript")
+        .await?;
+    assert!(!key.is_empty());
+
+    let audit = OutboxRecord::new(
+        gid,
+        OutboxEntity::AuditLog,
+        "9001",
+        OutboxOp::Upsert,
+        r#"{"id":9001,"action":"live_test"}"#,
+        14_000,
+    )?;
+    adapter.enqueue(&audit).await?;
+
+    let outcome = adapter.drain_outbox_once(100).await?;
+    assert!(outcome.synced >= 8);
+    assert!(adapter.fetch_pending(100).await?.is_empty());
+
+    let purged = DualDbAdapter::purge_expired_postgres_transcripts(pool, gid, i64::MAX, 10).await?;
+    assert_eq!(purged, 1);
+    Ok(())
+}
+
+async fn cleanup_live_pg_guild(
+    pool: &sqlx::PgPool,
+    gid: GuildId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gid_i64 = gid.to_db_i64();
+    for sql in [
+        "DELETE FROM audit_logs WHERE guild_id = $1",
+        "DELETE FROM ticket_transcripts WHERE guild_id = $1",
+        "DELETE FROM member_economy WHERE guild_id = $1",
+        "DELETE FROM infractions WHERE guild_id = $1",
+        "DELETE FROM ticket_notes WHERE guild_id = $1",
+        "DELETE FROM tickets WHERE guild_id = $1",
+        "DELETE FROM ticket_categories WHERE guild_id = $1",
+        "DELETE FROM ticket_sequences WHERE guild_id = $1",
+        "DELETE FROM guild_configs WHERE guild_id = $1",
+    ] {
+        sqlx::query(sql).bind(gid_i64).execute(pool).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires live SUPABASE_DATABASE_URL"]
+async fn live_supabase_postgres_migrations_drain_retention_and_hydration()
+-> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("SUPABASE_DATABASE_URL")?;
+    let pool = build_pg_pool_lazy(&url, MAX_SUPABASE_CONNECTIONS)?;
+    DualDbAdapter::run_postgres_migrations(&pool).await?;
+
+    let tmp = TempDbDir::new("nebulosa_live_pg");
+    let db_path = tmp.path.join("live.db");
+    let cfg = DbConfig {
+        turso_path: db_path.clone(),
+        supabase_url: Some(url),
+        supabase_max_connections: MAX_SUPABASE_CONNECTIONS,
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let guild_raw = 0x4000_0000_0000_0000_u64 | (u64::try_from(nanos & 0x0FFF_FFFF_FFFF_FFFF)?);
+    let gid = GuildId::new(guild_raw)?;
+    let uid = UserId::new(1_000_001)?;
+    let tid = TicketId::new(100)?;
+
+    seed_and_drain_live_pg(&cfg, &pool, gid, uid, tid).await?;
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    let hydrated = DualDbAdapter::hydrate_from_supabase_if_missing(&cfg).await?;
+    assert!(hydrated.hydrated);
+    assert!(hydrated.rows_restored >= 6);
+
+    let reopened = DualDbAdapter::open(cfg).await?;
+    assert_eq!(
+        reopened.get_guild_config(gid).await?.map(|c| c.locale),
+        Some(Locale::Ja)
+    );
+    assert_eq!(
+        reopened.get_ticket(gid, tid).await?.map(|t| t.id),
+        Some(tid)
+    );
+    assert_eq!(reopened.list_notes(gid, tid).await?.len(), 1);
+    assert_eq!(
+        reopened
+            .get_member_economy(gid, uid)
+            .await?
+            .map(|e| e.level),
+        Some(u32::MAX)
+    );
+    assert_eq!(reopened.next_sequence(gid).await?, 2);
+
+    cleanup_live_pg_guild(&pool, gid).await?;
     Ok(())
 }

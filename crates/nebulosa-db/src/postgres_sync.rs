@@ -1,6 +1,6 @@
 //! Supabase Postgres async outbox drain, keepalive worker, hydration, and CTE retention.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nebulosa_app::{ClockPort, OutboxRepo, SystemClock};
@@ -14,7 +14,7 @@ use turso::{Builder, Value, params_from_iter};
 use crate::dto::{
     DeleteEntityOutboxPayload, GuildConfigOutboxPayload, InfractionOutboxPayload,
     MemberEconomyOutboxPayload, TicketCategoryOutboxPayload, TicketNoteOutboxPayload,
-    TicketOutboxPayload, TranscriptMetadataOutboxPayload, i64_to_u64, u64_to_i64,
+    TicketOutboxPayload, TranscriptMetadataOutboxPayload, i64_to_u32, i64_to_u64, u64_to_i64,
 };
 use crate::migrations::migrate_turso;
 use crate::{DbConfig, DbError, DrainOutcome, DualDbAdapter, HydrationOutcome, OutboxWorkerConfig};
@@ -433,10 +433,8 @@ async fn apply_member_economy_pg(
     match record.op {
         OutboxOp::Upsert => {
             let p: MemberEconomyOutboxPayload = serde_json::from_str(&record.payload_json)?;
-            let level = i32::try_from(p.level)
-                .map_err(|_| DbError::InvalidData("economy level out of i32 range".to_owned()))?;
-            let streak = i32::try_from(p.daily_streak)
-                .map_err(|_| DbError::InvalidData("daily_streak out of i32 range".to_owned()))?;
+            let _ = i64_to_u32(p.level, "member_economy.level")?;
+            let _ = i64_to_u32(p.daily_streak, "member_economy.daily_streak")?;
             sqlx::query(
                 "INSERT INTO member_economy (
                     guild_id, user_id, coins, xp, level, daily_streak,
@@ -457,8 +455,8 @@ async fn apply_member_economy_pg(
             .bind(p.user_id)
             .bind(p.coins)
             .bind(p.xp)
-            .bind(level)
-            .bind(streak)
+            .bind(p.level)
+            .bind(p.daily_streak)
             .bind(p.last_daily_claim_epoch_ms)
             .bind(p.last_xp_epoch_ms)
             .bind(p.updated_at_epoch_ms)
@@ -752,8 +750,8 @@ struct SnapshotEconomyRow {
     user_id: i64,
     coins: i64,
     xp: i64,
-    level: i32,
-    daily_streak: i32,
+    level: i64,
+    daily_streak: i64,
     last_daily_claim_epoch_ms: Option<i64>,
     last_xp_epoch_ms: Option<i64>,
     updated_at_epoch_ms: i64,
@@ -770,6 +768,14 @@ struct SnapshotTranscriptRow {
     sync_seq: i64,
 }
 
+struct SnapshotAuditLogRow {
+    id: i64,
+    guild_id: i64,
+    payload_json: String,
+    created_at_epoch_ms: i64,
+    sync_seq: i64,
+}
+
 struct SnapshotData {
     guild_configs: Vec<SnapshotGuildConfigRow>,
     ticket_sequences: Vec<SnapshotTicketSequenceRow>,
@@ -779,6 +785,7 @@ struct SnapshotData {
     infractions: Vec<SnapshotInfractionRow>,
     member_economy: Vec<SnapshotEconomyRow>,
     ticket_transcripts: Vec<SnapshotTranscriptRow>,
+    audit_logs: Vec<SnapshotAuditLogRow>,
     max_sync_seq: i64,
 }
 
@@ -792,6 +799,7 @@ impl SnapshotData {
             + self.infractions.len()
             + self.member_economy.len()
             + self.ticket_transcripts.len()
+            + self.audit_logs.len()
     }
 }
 
@@ -820,29 +828,14 @@ pub(crate) async fn hydrate_if_missing_with_pool(
     let snapshot = fetch_postgres_snapshot(&mut pg_tx, page_len).await?;
     pg_tx.commit().await?;
 
-    if let Some(parent) = config.turso_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let path_str = config.turso_path.to_str().ok_or_else(|| {
-        DbError::InvalidConfig("turso_path must be valid UTF-8 for turso::Builder".to_owned())
-    })?;
-    let db = Builder::new_local(path_str).build().await?;
-    let mut conn = db.connect()?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-
     let now_ms = SystemClock.now_epoch_ms();
-    migrate_turso(&mut conn, now_ms).await?;
-
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .await?;
     let rows_restored = snapshot.total_rows();
     let max_sync_seq = snapshot.max_sync_seq;
 
-    write_snapshot_into_turso(&tx, snapshot, now_ms).await?;
-    tx.commit().await?;
+    if let Err(err) = hydrate_local_turso_file(&config.turso_path, snapshot, now_ms).await {
+        cleanup_partial_turso_files(&config.turso_path);
+        return Err(err);
+    }
 
     Ok(HydrationOutcome {
         hydrated: true,
@@ -853,6 +846,41 @@ pub(crate) async fn hydrate_if_missing_with_pool(
         },
         rows_restored,
     })
+}
+
+async fn hydrate_local_turso_file(
+    turso_path: &Path,
+    snapshot: SnapshotData,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    if let Some(parent) = turso_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path_str = turso_path.to_str().ok_or_else(|| {
+        DbError::InvalidConfig("turso_path must be valid UTF-8 for turso::Builder".to_owned())
+    })?;
+    let db = Builder::new_local(path_str).build().await?;
+    let mut conn = db.connect()?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+
+    migrate_turso(&mut conn, now_ms).await?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .await?;
+    write_snapshot_into_turso(&tx, snapshot, now_ms).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn cleanup_partial_turso_files(turso_path: &Path) {
+    let _ = std::fs::remove_file(turso_path);
+    let wal_path = PathBuf::from(format!("{}-wal", turso_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", turso_path.display()));
+    let _ = std::fs::remove_file(wal_path);
+    let _ = std::fs::remove_file(shm_path);
 }
 
 async fn write_snapshot_into_turso(
@@ -875,6 +903,7 @@ async fn write_snapshot_into_turso(
         snapshot.infractions,
         snapshot.member_economy,
         snapshot.ticket_transcripts,
+        snapshot.audit_logs,
     )
     .await?;
 
@@ -1006,6 +1035,7 @@ async fn write_mod_economy_transcript_snapshot(
     infractions: Vec<SnapshotInfractionRow>,
     member_economy: Vec<SnapshotEconomyRow>,
     ticket_transcripts: Vec<SnapshotTranscriptRow>,
+    audit_logs: Vec<SnapshotAuditLogRow>,
 ) -> Result<(), DbError> {
     for row in infractions {
         tx.execute(
@@ -1034,6 +1064,8 @@ async fn write_mod_economy_transcript_snapshot(
         .await?;
     }
     for row in member_economy {
+        let _ = i64_to_u32(row.level, "member_economy.level")?;
+        let _ = i64_to_u32(row.daily_streak, "member_economy.daily_streak")?;
         tx.execute(
             "INSERT INTO member_economy (
                 guild_id, user_id, coins, xp, level, daily_streak,
@@ -1044,8 +1076,8 @@ async fn write_mod_economy_transcript_snapshot(
                 Value::Integer(row.user_id),
                 Value::Integer(row.coins),
                 Value::Integer(row.xp),
-                Value::Integer(i64::from(row.level)),
-                Value::Integer(i64::from(row.daily_streak)),
+                Value::Integer(row.level),
+                Value::Integer(row.daily_streak),
                 Value::from(row.last_daily_claim_epoch_ms),
                 Value::from(row.last_xp_epoch_ms),
                 Value::Integer(row.updated_at_epoch_ms),
@@ -1068,6 +1100,21 @@ async fn write_mod_economy_transcript_snapshot(
                 Value::Integer(row.created_at_epoch_ms),
                 Value::Integer(row.sync_seq),
             ]),
+        )
+        .await?;
+    }
+    for row in audit_logs {
+        tx.execute(
+            "INSERT INTO audit_logs \
+             (id, guild_id, payload_json, created_at_epoch_ms, sync_seq) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                row.id,
+                row.guild_id,
+                row.payload_json,
+                row.created_at_epoch_ms,
+                row.sync_seq,
+            ),
         )
         .await?;
     }
@@ -1124,6 +1171,7 @@ async fn fetch_postgres_snapshot(
     let member_economy = fetch_member_economy_snapshot(tx, page_len, &mut max_sync_seq).await?;
     let ticket_transcripts =
         fetch_ticket_transcripts_snapshot(tx, page_len, &mut max_sync_seq).await?;
+    let audit_logs = fetch_audit_logs_snapshot(tx, page_len, &mut max_sync_seq).await?;
 
     Ok(SnapshotData {
         guild_configs,
@@ -1134,6 +1182,7 @@ async fn fetch_postgres_snapshot(
         infractions,
         member_economy,
         ticket_transcripts,
+        audit_logs,
         max_sync_seq,
     })
 }
@@ -1403,6 +1452,34 @@ async fn fetch_ticket_transcripts_snapshot(
     .await
 }
 
+async fn fetch_audit_logs_snapshot(
+    tx: &mut PgTransaction<'_, Postgres>,
+    page_len: u32,
+    max_sync_seq: &mut i64,
+) -> Result<Vec<SnapshotAuditLogRow>, DbError> {
+    fetch_paged(
+        tx,
+        "SELECT id, guild_id, payload_json::TEXT, created_at_epoch_ms, sync_seq \
+         FROM audit_logs ORDER BY guild_id ASC, id ASC LIMIT $1 OFFSET $2",
+        page_len,
+        max_sync_seq,
+        |r| {
+            let seq = r.try_get(4)?;
+            Ok((
+                SnapshotAuditLogRow {
+                    id: r.try_get(0)?,
+                    guild_id: r.try_get(1)?,
+                    payload_json: r.try_get(2)?,
+                    created_at_epoch_ms: r.try_get(3)?,
+                    sync_seq: seq,
+                },
+                seq,
+            ))
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use nebulosa_app::OutboxRepo;
@@ -1412,7 +1489,7 @@ mod tests {
     use crate::DualDbAdapter;
 
     #[tokio::test]
-    async fn snapshot_hydration_advances_outbox_sequence_past_max_sync_seq()
+    async fn snapshot_hydration_advances_outbox_sequence_past_max_sync_seq_including_audit_logs()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(
             "nebulosa_hydrate_seq_test_{}",
@@ -1448,9 +1525,27 @@ mod tests {
                 tickets: Vec::new(),
                 ticket_notes: Vec::new(),
                 infractions: Vec::new(),
-                member_economy: Vec::new(),
+                member_economy: vec![SnapshotEconomyRow {
+                    guild_id: 77,
+                    user_id: 99,
+                    coins: 123,
+                    xp: 456,
+                    level: i64::from(u32::MAX),
+                    daily_streak: i64::from(u32::MAX),
+                    last_daily_claim_epoch_ms: None,
+                    last_xp_epoch_ms: None,
+                    updated_at_epoch_ms: 1_000,
+                    sync_seq: 421,
+                }],
                 ticket_transcripts: Vec::new(),
-                max_sync_seq: 420,
+                audit_logs: vec![SnapshotAuditLogRow {
+                    id: 10,
+                    guild_id: 77,
+                    payload_json: r#"{"action":"ban"}"#.to_owned(),
+                    created_at_epoch_ms: 1_500,
+                    sync_seq: 850,
+                }],
+                max_sync_seq: 850,
             };
             write_snapshot_into_turso(&tx, snapshot, 2_000).await?;
             tx.commit().await?;
@@ -1464,6 +1559,16 @@ mod tests {
         .await?;
         assert!(adapter.fetch_pending(10).await?.is_empty());
 
+        let econ = nebulosa_app::EconomyRepo::get_member_economy(
+            &adapter,
+            GuildId::new(77)?,
+            nebulosa_domain::UserId::new(99)?,
+        )
+        .await?
+        .ok_or("missing hydrated economy row")?;
+        assert_eq!(econ.level, u32::MAX);
+        assert_eq!(econ.daily_streak, u32::MAX);
+
         let mut cfg = GuildConfig::new(GuildId::new(77)?);
         cfg.locale = Locale::En;
         nebulosa_app::GuildConfigRepo::upsert_guild_config(&adapter, &cfg).await?;
@@ -1471,11 +1576,56 @@ mod tests {
         let pending = adapter.fetch_pending(10).await?;
         assert_eq!(pending.len(), 1);
         assert!(
-            pending[0].seq.unwrap_or(0) > 420,
-            "expected outbox seq > 420 after hydration watermark, got {:?}",
+            pending[0].seq.unwrap_or(0) > 850,
+            "expected outbox seq > 850 after audit_logs hydration watermark, got {:?}",
             pending[0].seq
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_local_hydration_cleans_up_partial_db_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "nebulosa_hydrate_cleanup_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let db_path = dir.join("partial.db");
+        let bad_snapshot = SnapshotData {
+            guild_configs: Vec::new(),
+            ticket_sequences: Vec::new(),
+            ticket_categories: Vec::new(),
+            tickets: Vec::new(),
+            ticket_notes: Vec::new(),
+            infractions: Vec::new(),
+            member_economy: vec![SnapshotEconomyRow {
+                guild_id: 1,
+                user_id: 2,
+                coins: 0,
+                xp: 0,
+                level: -1, // triggers i64_to_u32 failure mid-transaction
+                daily_streak: 0,
+                last_daily_claim_epoch_ms: None,
+                last_xp_epoch_ms: None,
+                updated_at_epoch_ms: 1_000,
+                sync_seq: 1,
+            }],
+            ticket_transcripts: Vec::new(),
+            audit_logs: Vec::new(),
+            max_sync_seq: 1,
+        };
+
+        let res = hydrate_local_turso_file(&db_path, bad_snapshot, 2_000).await;
+        assert!(res.is_err());
+        cleanup_partial_turso_files(&db_path);
+        assert!(
+            !db_path.exists(),
+            "partial .db file must be removed so hydration retries cleanly"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
