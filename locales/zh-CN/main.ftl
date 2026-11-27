@@ -64,3 +64,87 @@ error-permission-denied = ❌ 缺少 **{ $permission }** 权限。请联系管�
 error-invalid-input = ⚠️ 参数无效：{ $reason }。请修改后重试。
 error-not-configured = ⚠️ **{ $guild }** 尚未完成此模块配置，请先运行 `/setup` 启用。
 error-internal = ❌ 发生意外的内部错误。若问题持续，请运行 `nebulosa doctor` 并检查日志。
+error-guild-only = ⚠️ 此指令仅可在 Discord 服务器中使用。
+error-stale-component = ⚠️ 此交互面板已过期，请让管理员使用 `/setup` 重新生成。
+
+# /setup 控制中心
+setup-subtitle = 为 **{ $guild }** 配置语言、权限策略、角色与核心模块。
+setup-policy-updated = 配置权限策略已更新为 **{ $policy }**。
+setup-no-changes = 当前展示实时配置。可通过参数或下方控件修改设置。
+setup-btn-refresh = 刷新
+setup-btn-toggle-policy = 切换策略
+setup-btn-doctor = 运行诊断
+setup-btn-help = 帮助指南
+setup-select-locale-placeholder = 选择服务器语言...
+setup-policy-admin-manage = 管理员或管理服务器权限
+setup-policy-strict-admin = 仅限管理员
+setup-field-locale = 语言
+setup-field-policy = 配置策略
+setup-field-mod-role = 版主角色
+setup-field-audit-channel = 审计频道
+setup-field-welcome = 欢迎模块
+setup-field-goodbye = 告别模块
+setup-field-xp = 经验与等级
+setup-field-tickets = 工单保留天数
+setup-field-daily = 每日基础奖励
+setup-status-enabled = 已启用
+setup-status-disabled = 已禁用
+setup-status-unset = 未配置
+setup-preflight-ok = ✅ 机器人权限：全部 9 项所需权限均已就绪。
+setup-preflight-warn = ⚠️ 机器人权限：缺少 **{ $count }** 项权限：{ $missing }。
+
+# /doctor 实时诊断
+doctor-subtitle = 服务器实时遥测、存储状态、渲染引擎与机器人权限预检。
+doctor-field-locale = 当前语言
+doctor-field-db = 存储后端
+doctor-field-renderer = 渲染引擎
+doctor-field-modules = 服务器模块
+doctor-field-permissions = 机器人权限预检
+doctor-renderer-webp = 动态 WebP（支持静态 PNG 回退）
+doctor-renderer-png = 静态 PNG 回退模式
+doctor-perms-all-ok = ✅ 全部 9 项所需权限已就绪。
+doctor-perms-missing = ⚠️ 缺少 **{ $count }** 项权限：{ $missing }
+
+# /info 卡片
+info-server-title = 🌌 服务器概览 · { $guild }
+info-user-title = ✨ 成员档案 · { $user }
+info-bot-title = 🚀 Nebulosa 运行遥测
+info-field-id = ID
+info-field-owner = 所有者
+info-field-members = 成员数
+info-field-locale = 机器人语言
+info-field-boosts = 助力等级
+info-field-roles = 角色数
+info-field-channels = 频道数
+info-field-joined = 加入时间
+info-field-created = 账号创建
+info-field-account-type = 账号类型
+info-field-highest-role = 最高角色
+info-field-bot-tag = 机器人身份
+info-field-shards = 网关分片
+info-field-guilds = 已缓存服务器
+info-field-storage = 双数据库引擎
+info-field-renderer = 卡片引擎
+info-field-commands = 斜杠指令数
+info-yes = 是
+info-no = 否
+
+# /help 帮助指南
+help-title = ✨ Nebulosa 指令矩阵
+help-subtitle = 浏览当前可用的核心指令与即将推出的功能模块。
+help-active-badge = 已上线
+help-upcoming-badge = 即将推出
+help-usage-label = 用法
+help-aliases-label = 别名
+help-module-label = 所属模块
+help-unknown-command = ⚠️ 未找到与 `{ $command }` 匹配的指令。请在下方选择模块或使用 `/help` 自动补全。
+help-footer-tip = 提示：`/help command:` 支持 `es`、`en`、`ja`、`zh-CN` 多语言自动补全。
+help-select-placeholder = 选择要查看的模块或指令...
+help-btn-overview = 全部模块
+help-module-core = 核心功能
+help-module-config = 配置管理
+help-module-greeting = 欢迎与告别
+help-module-mod = 管理处罚
+help-module-ticket = 工单系统
+help-module-economy = 经济与经验
+help-module-fun = 趣味指令

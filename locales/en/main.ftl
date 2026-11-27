@@ -64,3 +64,87 @@ error-permission-denied = ❌ Missing **{ $permission }** permission. Ask an adm
 error-invalid-input = ⚠️ Invalid input: { $reason }. Adjust the parameter and try again.
 error-not-configured = ⚠️ This module is not configured yet for **{ $guild }**. Run `/setup` to enable it.
 error-internal = ❌ An unexpected internal error occurred. Run `nebulosa doctor` and inspect logs if this persists.
+error-guild-only = ⚠️ This command can only be used inside a Discord server.
+error-stale-component = ⚠️ This panel interaction is outdated. Ask an administrator to recreate it via `/setup`.
+
+# Setup Control Center
+setup-subtitle = Configure server language, access policy, roles, and core modules for **{ $guild }**.
+setup-policy-updated = Setup policy updated to **{ $policy }**.
+setup-no-changes = Showing live configuration. Pass options or use the controls below to update.
+setup-btn-refresh = Refresh
+setup-btn-toggle-policy = Toggle Policy
+setup-btn-doctor = Run Doctor
+setup-btn-help = Help Guide
+setup-select-locale-placeholder = Select server language...
+setup-policy-admin-manage = Admin or Manage Server
+setup-policy-strict-admin = Strict Admin Only
+setup-field-locale = Language
+setup-field-policy = Setup Policy
+setup-field-mod-role = Moderator Role
+setup-field-audit-channel = Audit Channel
+setup-field-welcome = Welcome
+setup-field-goodbye = Goodbye
+setup-field-xp = XP & Levels
+setup-field-tickets = Ticket Retention
+setup-field-daily = Daily Base Reward
+setup-status-enabled = Enabled
+setup-status-disabled = Disabled
+setup-status-unset = Not set
+setup-preflight-ok = ✅ Bot permissions: all 9 required permissions granted.
+setup-preflight-warn = ⚠️ Bot permissions: missing **{ $count }** permission(s): { $missing }.
+
+# Live /doctor diagnostics
+doctor-subtitle = Live server telemetry, storage status, renderer status, and permission preflight.
+doctor-field-locale = Active Locale
+doctor-field-db = Storage Backend
+doctor-field-renderer = Visual Renderer
+doctor-field-modules = Guild Modules
+doctor-field-permissions = Bot Permission Preflight
+doctor-renderer-webp = Animated WebP (PNG fallback ready)
+doctor-renderer-png = Static PNG fallback
+doctor-perms-all-ok = ✅ All 9 required permissions are active.
+doctor-perms-missing = ⚠️ Missing **{ $count }** permission(s): { $missing }
+
+# /info cards
+info-server-title = 🌌 Server Overview · { $guild }
+info-user-title = ✨ Member Profile · { $user }
+info-bot-title = 🚀 Nebulosa Telemetry
+info-field-id = ID
+info-field-owner = Owner
+info-field-members = Members
+info-field-locale = Bot Locale
+info-field-boosts = Boosts
+info-field-roles = Roles
+info-field-channels = Channels
+info-field-joined = Joined Server
+info-field-created = Account Created
+info-field-account-type = Account Type
+info-field-highest-role = Highest Role
+info-field-bot-tag = Bot Identity
+info-field-shards = Gateway Shards
+info-field-guilds = Cached Guilds
+info-field-storage = Dual-DB Backend
+info-field-renderer = Card Engine
+info-field-commands = Slash Commands
+info-yes = Yes
+info-no = No
+
+# /help interactive guide
+help-title = ✨ Nebulosa Command Matrix
+help-subtitle = Explore active core commands and upcoming vertical modules.
+help-active-badge = ACTIVE
+help-upcoming-badge = UPCOMING
+help-usage-label = Usage
+help-aliases-label = Aliases
+help-module-label = Module
+help-unknown-command = ⚠️ No command matched `{ $command }`. Choose a module below or use `/help` autocomplete.
+help-footer-tip = Tip: use `/help command:` autocomplete in `es`, `en`, `ja`, or `zh-CN`.
+help-select-placeholder = Inspect a module or command...
+help-btn-overview = All Modules
+help-module-core = Core
+help-module-config = Config
+help-module-greeting = Welcome & Goodbye
+help-module-mod = Moderation
+help-module-ticket = Tickets
+help-module-economy = Economy & XP
+help-module-fun = Fun

@@ -64,3 +64,87 @@ error-permission-denied = ❌ 権限 **{ $permission }** が不足していま�
 error-invalid-input = ⚠️ 入力が無効です: { $reason }。値を修正してもう一度お試しください。
 error-not-configured = ⚠️ **{ $guild }** ではこのモジュールが未設定です。`/setup` を実行して有効化してください。
 error-internal = ❌ 予期しない内部エラーが発生しました。続く場合は `nebulosa doctor` を実行しログを確認してください。
+error-guild-only = ⚠️ このコマンドは Discord サーバー内でのみ使用できます。
+error-stale-component = ⚠️ このパネル操作は古いバージョンのものです。管理者に `/setup` で再作成してもらってください。
+
+# /setup コントロールセンター
+setup-subtitle = **{ $guild }** の言語、権限ポリシー、ロール、主要モジュールを設定します。
+setup-policy-updated = 設定権限ポリシーを **{ $policy }** に更新しました。
+setup-no-changes = 現在の設定を表示しています。オプション指定または下の操作で変更できます。
+setup-btn-refresh = 更新
+setup-btn-toggle-policy = ポリシー切替
+setup-btn-doctor = 診断を実行
+setup-btn-help = ヘルプガイド
+setup-select-locale-placeholder = サーバー言語を選択...
+setup-policy-admin-manage = 管理者またはサーバー管理権限
+setup-policy-strict-admin = 管理者のみ
+setup-field-locale = 言語
+setup-field-policy = 設定ポリシー
+setup-field-mod-role = モデレーターロール
+setup-field-audit-channel = 監査チャンネル
+setup-field-welcome = ウェルカム
+setup-field-goodbye = お見送り
+setup-field-xp = XPとレベル
+setup-field-tickets = チケット保持日数
+setup-field-daily = デイリー基本報酬
+setup-status-enabled = 有効
+setup-status-disabled = 無効
+setup-status-unset = 未設定
+setup-preflight-ok = ✅ Bot権限: 必須9権限がすべて有効です。
+setup-preflight-warn = ⚠️ Bot権限: **{ $count }** 件の権限が不足しています: { $missing }。
+
+# /doctor ライブ診断
+doctor-subtitle = サーバー設定、ストレージ、描画エンジン、Bot権限のライブ診断結果です。
+doctor-field-locale = 使用中の言語
+doctor-field-db = ストレージ基盤
+doctor-field-renderer = 描画エンジン
+doctor-field-modules = サーバーモジュール
+doctor-field-permissions = Bot権限プリフライト
+doctor-renderer-webp = アニメーション WebP (PNG代替対応)
+doctor-renderer-png = 静的 PNG モード
+doctor-perms-all-ok = ✅ 必須9権限がすべて有効です。
+doctor-perms-missing = ⚠️ 不足権限 (**{ $count }** 件): { $missing }
+
+# /info カード
+info-server-title = 🌌 サーバー概要 · { $guild }
+info-user-title = ✨ メンバー情報 · { $user }
+info-bot-title = 🚀 Nebulosa テレメトリ
+info-field-id = ID
+info-field-owner = オーナー
+info-field-members = メンバー数
+info-field-locale = Bot 言語
+info-field-boosts = ブースト
+info-field-roles = ロール数
+info-field-channels = チャンネル数
+info-field-joined = サーバー参加日
+info-field-created = アカウント作成日
+info-field-account-type = アカウント種別
+info-field-highest-role = 最高ロール
+info-field-bot-tag = Bot ID
+info-field-shards = Gateway シャード
+info-field-guilds = キャッシュ済みサーバー
+info-field-storage = Dual-DB バックエンド
+info-field-renderer = カードエンジン
+info-field-commands = スラッシュコマンド
+info-yes = はい
+info-no = いいえ
+
+# /help ガイド
+help-title = ✨ Nebulosa コマンド一覧
+help-subtitle = 利用可能なコアコマンドと今後のモジュールを確認できます。
+help-active-badge = 有効
+help-upcoming-badge = 近日公開
+help-usage-label = 使い方
+help-aliases-label = エイリアス
+help-module-label = モジュール
+help-unknown-command = ⚠️ `{ $command }` に一致するコマンドはありません。下のメニューまたは `/help` の補完をお試しください。
+help-footer-tip = ヒント: `/help command:` は `es` / `en` / `ja` / `zh-CN` での入力補完に対応しています。
+help-select-placeholder = モジュールまたはコマンドを選択...
+help-btn-overview = 全モジュール
+help-module-core = コア
+help-module-config = 設定
+help-module-greeting = 挨拶・お見送り
+help-module-mod = モデレーション
+help-module-ticket = チケット
+help-module-economy = 経済とXP
+help-module-fun = お楽しみ

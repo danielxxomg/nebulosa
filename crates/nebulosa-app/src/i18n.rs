@@ -221,6 +221,9 @@ fn sample_args() -> FluentArgs<'static> {
     args.set("page", 1);
     args.set("length", 24);
     args.set("permission", "tickets.manage");
+    args.set("policy", "admin_or_manage");
+    args.set("missing", "MANAGE_ROLES");
+    args.set("command", "setup");
     args
 }
 

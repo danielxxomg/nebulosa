@@ -64,3 +64,87 @@ error-permission-denied = ❌ No cuentas con el permiso **{ $permission }**. Sol
 error-invalid-input = ⚠️ Dato inválido: { $reason }. Corrige el parámetro e inténtalo de nuevo.
 error-not-configured = ⚠️ Este módulo aún no está configurado en **{ $guild }**. Ejecuta `/setup` para activarlo.
 error-internal = ❌ Ocurrió un fallo interno inesperado. Si persiste, ejecuta `nebulosa doctor` y revisa los registros.
+error-guild-only = ⚠️ Este comando solo puede usarse dentro de un servidor de Discord.
+error-stale-component = ⚠️ Este panel pertenece a una versión anterior. Pide a un administrador recrearlo con `/setup`.
+
+# Centro de Control /setup
+setup-subtitle = Configura idioma, política de acceso, roles y módulos principales para **{ $guild }**.
+setup-policy-updated = Política de configuración actualizada a **{ $policy }**.
+setup-no-changes = Mostrando configuración actual. Pasa opciones o usa los controles de abajo para actualizar.
+setup-btn-refresh = Actualizar
+setup-btn-toggle-policy = Cambiar política
+setup-btn-doctor = Diagnóstico
+setup-btn-help = Guía de ayuda
+setup-select-locale-placeholder = Selecciona el idioma del servidor...
+setup-policy-admin-manage = Administrador o Gestionar Servidor
+setup-policy-strict-admin = Solo Administrador estricto
+setup-field-locale = Idioma
+setup-field-policy = Política de ajuste
+setup-field-mod-role = Rol moderador
+setup-field-audit-channel = Canal de auditoría
+setup-field-welcome = Bienvenida
+setup-field-goodbye = Despedida
+setup-field-xp = XP y Niveles
+setup-field-tickets = Retención de tickets
+setup-field-daily = Recompensa diaria base
+setup-status-enabled = Activado
+setup-status-disabled = Desactivado
+setup-status-unset = Sin configurar
+setup-preflight-ok = ✅ Permisos del bot: los 9 permisos requeridos están activos.
+setup-preflight-warn = ⚠️ Permisos del bot: faltan **{ $count }** permiso(s): { $missing }.
+
+# Diagnóstico en vivo /doctor
+doctor-subtitle = Telemetría en vivo del servidor, almacenamiento, motor visual y permisos del bot.
+doctor-field-locale = Idioma activo
+doctor-field-db = Motor de datos
+doctor-field-renderer = Motor visual
+doctor-field-modules = Módulos del servidor
+doctor-field-permissions = Verificación de permisos del bot
+doctor-renderer-webp = WebP animado (con respaldo PNG listo)
+doctor-renderer-png = Respaldo PNG estático
+doctor-perms-all-ok = ✅ Los 9 permisos requeridos están activos.
+doctor-perms-missing = ⚠️ Faltan **{ $count }** permiso(s): { $missing }
+
+# Tarjetas /info
+info-server-title = 🌌 Resumen del Servidor · { $guild }
+info-user-title = ✨ Perfil de Miembro · { $user }
+info-bot-title = 🚀 Telemetría de Nebulosa
+info-field-id = ID
+info-field-owner = Propietario
+info-field-members = Miembros
+info-field-locale = Idioma del bot
+info-field-boosts = Mejoras
+info-field-roles = Roles
+info-field-channels = Canales
+info-field-joined = Ingreso al servidor
+info-field-created = Cuenta creada
+info-field-account-type = Tipo de cuenta
+info-field-highest-role = Rol más alto
+info-field-bot-tag = Identidad del bot
+info-field-shards = Shards del Gateway
+info-field-guilds = Servidores en caché
+info-field-storage = Motor Dual-DB
+info-field-renderer = Motor de tarjetas
+info-field-commands = Comandos registrados
+info-yes = Sí
+info-no = No
+
+# Guía interactiva /help
+help-title = ✨ Matriz de Comandos Nebulosa
+help-subtitle = Explora los comandos activos y los módulos verticales planificados.
+help-active-badge = ACTIVO
+help-upcoming-badge = PRÓXIMO
+help-usage-label = Uso
+help-aliases-label = Alias
+help-module-label = Módulo
+help-unknown-command = ⚠️ No se encontró `{ $command }`. Elige un módulo abajo o usa el autocompletado de `/help`.
+help-footer-tip = Consejo: usa el autocompletado de `/help command:` en `es`, `en`, `ja` o `zh-CN`.
+help-select-placeholder = Inspecciona un módulo o comando...
+help-btn-overview = Todos los módulos
+help-module-core = Núcleo
+help-module-config = Configuración
+help-module-greeting = Bienvenida y Despedida
+help-module-mod = Moderación
+help-module-ticket = Tickets
+help-module-economy = Economía y XP
+help-module-fun = Diversión
