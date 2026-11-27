@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use nebulosa_db::{DbConfig, MAX_SUPABASE_CONNECTIONS};
-use nebulosa_domain::Locale;
+use nebulosa_domain::{GuildId, Locale};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -409,6 +409,8 @@ pub struct LoadedRuntimeConfig {
     pub discord_token: Option<SecretString>,
     /// Optional raw Discord application ID string.
     pub discord_application_id: Option<String>,
+    /// Optional development guild snowflake for guild-scoped command sync (`DEV_GUILD_ID`).
+    pub dev_guild_id: Option<String>,
     /// Local Turso `SQLite` file path.
     pub turso_db_path: PathBuf,
     /// Optional Supabase Postgres URI.
@@ -432,6 +434,7 @@ impl fmt::Debug for LoadedRuntimeConfig {
             .field("toml_file_exists", &self.toml_file_exists)
             .field("discord_token", &self.discord_token)
             .field("discord_application_id", &self.discord_application_id)
+            .field("dev_guild_id", &self.dev_guild_id)
             .field("turso_db_path", &self.turso_db_path)
             .field(
                 "supabase_database_url",
@@ -503,6 +506,7 @@ impl LoadedRuntimeConfig {
             toml_file_exists,
             discord_token: non_empty("DISCORD_TOKEN").map(SecretString::new),
             discord_application_id: non_empty("DISCORD_APPLICATION_ID"),
+            dev_guild_id: non_empty("DEV_GUILD_ID"),
             turso_db_path,
             supabase_database_url: non_empty("SUPABASE_DATABASE_URL").map(SecretString::new),
             assets_dir,
@@ -530,6 +534,22 @@ impl LoadedRuntimeConfig {
             .as_deref()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .and_then(NonZeroU64::new)
+    }
+
+    /// Parses optional `DEV_GUILD_ID` as a [`GuildId`] snowflake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Config`] if `DEV_GUILD_ID` is set to an invalid or zero value.
+    pub fn parsed_dev_guild_id(&self) -> Result<Option<GuildId>, CliError> {
+        let Some(raw) = self.dev_guild_id.as_deref() else {
+            return Ok(None);
+        };
+        raw.trim().parse::<GuildId>().map(Some).map_err(|_| {
+            CliError::Config(format!(
+                "invalid DEV_GUILD_ID '{raw}': must be a non-zero numeric snowflake"
+            ))
+        })
     }
 }
 

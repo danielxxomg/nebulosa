@@ -520,6 +520,7 @@ mod tests {
             toml_file_exists: false,
             discord_token: Some(SecretString::new("valid-token-example-9999".to_owned())),
             discord_application_id: Some("123456789012345678".to_owned()),
+            dev_guild_id: None,
             turso_db_path: bad_db,
             supabase_database_url: Some(SecretString::new(
                 "postgresql://postgres:secretpw@db.ref.supabase.co:5432/postgres".to_owned(),

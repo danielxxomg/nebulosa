@@ -1,8 +1,15 @@
 //! `nebulosa run` Pterodactyl-friendly non-interactive runtime entrypoint.
 
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Args;
+use nebulosa_app::{GuildConfigService, HelpCatalog, NebulosaCaches, Translator};
+use nebulosa_db::{DbConfig, DualDbAdapter, OutboxWorkerConfig};
+use nebulosa_discord::{BotDependencies, DiscordBot, DiscordRuntimeConfig};
+use nebulosa_render::CardRenderer;
+use tokio::sync::watch;
 
 use crate::commands::doctor::{CheckStatus, DiagnosticReport, run_diagnostics};
 use crate::config::{CliError, LoadedRuntimeConfig, is_placeholder_secret, mask_database_url};
@@ -15,12 +22,25 @@ pub struct RunArgs {
     pub check_only: bool,
 }
 
+/// Resolved runtime wiring inputs built from [`LoadedRuntimeConfig`].
+#[derive(Debug, Clone)]
+pub struct RuntimeWiringPlan {
+    /// Local Turso + optional Supabase Postgres pool configuration.
+    pub db_config: DbConfig,
+    /// Outbox drain + keepalive worker configuration.
+    pub outbox_config: OutboxWorkerConfig,
+    /// Discord Gateway & command sync configuration.
+    pub discord_config: DiscordRuntimeConfig,
+    /// Maximum concurrent animated WebP card renders.
+    pub max_concurrent_renders: usize,
+}
+
 /// Validates non-interactive startup prerequisites and logs masked telemetry.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::PreflightFailed`] if critical runtime prerequisites fail
-/// or Discord credentials are missing/placeholders.
+/// Returns [`CliError::PreflightFailed`] or [`CliError::Config`] if critical
+/// runtime prerequisites fail or Discord credentials / `DEV_GUILD_ID` are invalid.
 pub fn preflight_startup(cfg: &LoadedRuntimeConfig) -> Result<DiagnosticReport, CliError> {
     let report = run_diagnostics(cfg);
     for item in &report.items {
@@ -64,6 +84,8 @@ pub fn preflight_startup(cfg: &LoadedRuntimeConfig) -> Result<DiagnosticReport, 
         ));
     }
 
+    let dev_guild_id = cfg.parsed_dev_guild_id()?;
+
     tracing::info!(
         pterodactyl = cfg.is_pterodactyl,
         turso_db = %cfg.turso_db_path.display(),
@@ -72,13 +94,68 @@ pub fn preflight_startup(cfg: &LoadedRuntimeConfig) -> Result<DiagnosticReport, 
             .as_ref()
             .map_or_else(|| "local-only".to_owned(), |u| mask_database_url(u.expose())),
         assets_dir = %cfg.assets_dir.display(),
+        dev_guild_id = ?dev_guild_id,
         "Nebulosa startup preflight passed"
     );
 
     Ok(report)
 }
 
-/// Runs startup preflight and enters the runtime loop stub until shutdown signal.
+/// Builds the typed runtime wiring plan from validated [`LoadedRuntimeConfig`].
+///
+/// # Errors
+///
+/// Returns [`CliError`] if TOML validation, credentials, or `DEV_GUILD_ID` are invalid.
+pub fn build_runtime_wiring(cfg: &LoadedRuntimeConfig) -> Result<RuntimeWiringPlan, CliError> {
+    let default_locale = cfg.toml.validate()?;
+    let token = cfg
+        .discord_token
+        .as_ref()
+        .filter(|tok| !is_placeholder_secret(tok.expose()))
+        .map(|tok| tok.expose().to_owned())
+        .ok_or_else(|| {
+            CliError::PreflightFailed("DISCORD_TOKEN is missing or placeholder".to_owned())
+        })?;
+    let application_id = cfg.parsed_application_id().ok_or_else(|| {
+        CliError::PreflightFailed("DISCORD_APPLICATION_ID is missing or invalid".to_owned())
+    })?;
+    let dev_guild_id = cfg.parsed_dev_guild_id()?;
+
+    let db_config = DbConfig {
+        turso_path: cfg.turso_db_path.clone(),
+        supabase_url: cfg
+            .supabase_database_url
+            .as_ref()
+            .map(|s| s.expose().to_owned()),
+        supabase_max_connections: cfg.toml.database.supabase_max_connections,
+    };
+    db_config
+        .validate()
+        .map_err(|err| CliError::Config(err.to_string()))?;
+
+    let outbox_config = OutboxWorkerConfig {
+        batch_size: cfg.toml.database.outbox_batch_size,
+        keepalive_interval: Duration::from_secs(cfg.toml.database.keepalive_interval_secs),
+        ..OutboxWorkerConfig::default()
+    };
+
+    let discord_config = DiscordRuntimeConfig {
+        token,
+        application_id,
+        dev_guild_id,
+        default_locale,
+    };
+
+    Ok(RuntimeWiringPlan {
+        db_config,
+        outbox_config,
+        discord_config,
+        max_concurrent_renders: cfg.toml.render.max_concurrent_renders,
+    })
+}
+
+/// Runs startup preflight and launches the full Dual-DB + Takumi + Twilight Gateway runtime
+/// until `Ctrl-C` or `SIGTERM` graceful shutdown.
 pub async fn execute(args: RunArgs) -> ExitCode {
     let cfg = match LoadedRuntimeConfig::load_from_process() {
         Ok(cfg) => cfg,
@@ -98,18 +175,97 @@ pub async fn execute(args: RunArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    tracing::info!(
-        "Nebulosa runtime stub online (full Turso/Supabase sync and Discord Gateway wired in T7-T8); press Ctrl-C to stop"
-    );
-    match tokio::signal::ctrl_c().await {
+    match run_live_runtime(&cfg).await {
         Ok(()) => {
-            tracing::info!("shutdown signal received; exiting cleanly");
+            tracing::info!("Nebulosa shutdown complete");
             ExitCode::SUCCESS
         }
         Err(err) => {
-            tracing::error!(error = %err, "failed waiting for shutdown signal");
+            tracing::error!(error = %err, "Nebulosa runtime exited with error");
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn run_live_runtime(cfg: &LoadedRuntimeConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let plan = build_runtime_wiring(cfg)?;
+
+    let hydration = DualDbAdapter::hydrate_from_supabase_if_missing(&plan.db_config).await?;
+    if hydration.hydrated {
+        tracing::info!(
+            rows_restored = hydration.rows_restored,
+            max_sync_seq = hydration.max_sync_seq,
+            "cold-start hydration restored local Turso DB from Supabase"
+        );
+    }
+
+    let db = Arc::new(DualDbAdapter::open(plan.db_config).await?);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let outbox_handle = db.spawn_outbox_worker(plan.outbox_config, shutdown_rx.clone());
+
+    let translator = Arc::new(Translator::new()?);
+    let renderer = Arc::new(CardRenderer::from_assets_dir(
+        &cfg.assets_dir,
+        plan.max_concurrent_renders,
+        Arc::clone(&translator),
+    )?);
+
+    let caches = NebulosaCaches::default();
+    let guild_configs = Arc::new(GuildConfigService::new(
+        Arc::clone(&db) as Arc<dyn nebulosa_app::GuildConfigRepo>,
+        caches.clone(),
+    ));
+    let help_catalog = Arc::new(HelpCatalog::standard());
+
+    let deps = BotDependencies {
+        guild_configs,
+        help_catalog,
+        translator,
+        caches,
+        storage: Arc::clone(&db) as Arc<dyn nebulosa_app::StoragePort>,
+        renderer,
+    };
+
+    let signal_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("shutdown signal received; closing Discord shards and outbox worker");
+        let _ = signal_tx.send(true);
+    });
+
+    let bot_result = DiscordBot::new(plan.discord_config, deps)
+        .run(shutdown_rx)
+        .await;
+
+    let _ = shutdown_tx.send(true);
+    signal_task.abort();
+    if let Err(join_err) = outbox_handle.await {
+        tracing::warn!(error = %join_err, "outbox worker join failed during shutdown");
+    }
+
+    bot_result?;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -117,9 +273,29 @@ pub async fn execute(args: RunArgs) -> ExitCode {
 mod tests {
     use std::path::PathBuf;
 
+    use nebulosa_domain::Locale;
+
     use crate::config::{AppTomlConfig, SecretString};
 
     use super::*;
+
+    fn sample_cfg(dir: &std::path::Path, token: &str) -> LoadedRuntimeConfig {
+        LoadedRuntimeConfig {
+            env_path: dir.join(".env"),
+            env_file_exists: false,
+            config_path: dir.join("nebulosa.toml"),
+            toml_file_exists: false,
+            discord_token: Some(SecretString::new(token.to_owned())),
+            discord_application_id: Some("123456789".to_owned()),
+            dev_guild_id: None,
+            turso_db_path: dir.join("nebulosa.db"),
+            supabase_database_url: None,
+            assets_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Nebulosa-Assets"),
+            rust_log: "info".to_owned(),
+            is_pterodactyl: false,
+            toml: AppTomlConfig::default(),
+        }
+    }
 
     #[test]
     fn run_preflight_requires_real_discord_credentials_and_valid_assets()
@@ -130,28 +306,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nebulosa_run_test_{nanos}"));
         std::fs::create_dir_all(&dir)?;
 
-        let placeholder_cfg = LoadedRuntimeConfig {
-            env_path: dir.join(".env"),
-            env_file_exists: false,
-            config_path: dir.join("nebulosa.toml"),
-            toml_file_exists: false,
-            discord_token: Some(SecretString::new("replace-with-bot-token".to_owned())),
-            discord_application_id: Some("123456789".to_owned()),
-            turso_db_path: dir.join("nebulosa.db"),
-            supabase_database_url: None,
-            assets_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Nebulosa-Assets"),
-            rust_log: "info".to_owned(),
-            is_pterodactyl: false,
-            toml: AppTomlConfig::default(),
-        };
+        let placeholder_cfg = sample_cfg(&dir, "replace-with-bot-token");
         assert!(preflight_startup(&placeholder_cfg).is_err());
 
-        let valid_cfg = LoadedRuntimeConfig {
-            discord_token: Some(SecretString::new("real-bot-token-abc123".to_owned())),
-            ..placeholder_cfg
-        };
+        let valid_cfg = sample_cfg(&dir, "real-bot-token-abc123");
         let report = preflight_startup(&valid_cfg)?;
         assert!(!report.has_failures(false));
+
+        let mut bad_dev_guild = sample_cfg(&dir, "real-bot-token-abc123");
+        bad_dev_guild.dev_guild_id = Some("0".to_owned());
+        assert!(preflight_startup(&bad_dev_guild).is_err());
+
+        let mut with_dev_guild = sample_cfg(&dir, "real-bot-token-abc123");
+        with_dev_guild.dev_guild_id = Some("987654321".to_owned());
+        let plan = build_runtime_wiring(&with_dev_guild)?;
+        assert_eq!(plan.discord_config.application_id.get(), 123_456_789);
+        assert_eq!(
+            plan.discord_config
+                .dev_guild_id
+                .map(nebulosa_domain::GuildId::get),
+            Some(987_654_321)
+        );
+        assert_eq!(plan.discord_config.default_locale, Locale::Es);
+        assert_eq!(plan.max_concurrent_renders, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
