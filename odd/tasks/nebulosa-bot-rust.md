@@ -31,10 +31,10 @@
 
 ## Tasks
 
-- **T1** `[S6]` (`inline`) — Initialize Git (`main`), `.gitignore`, `LICENSE`, `AGENTS.md`, `odd/tasks/nebulosa-bot-rust.md`, Engram mirror, and baseline commit. Status: `in_progress`.
-- **T2** `[S6]` (`delegated: skills-scout`) — Install vetted external project-local skills into `.agents/skills/` and verify `archify doctor`. Status: `pending`.
-- **T3** `[S6]` (`delegated: twilight-skill-author`) — Create `.agents/skills/nebulosa-twilight-sqlx/SKILL.md` + Context7 reference sheets and register in `AGENTS.md`. Status: `pending`.
-- **T4** `[S2]` (`delegated: assets-builder`) — Design SVG/WebP banana variants (`banana_01..05.webp`, `dorada.webp`), optimize `Nebulosa-4x4`/`Nebulosa-Banner`, and add CJK+Emoji open-license fonts (`Inter` Bold/SemiBold, `NotoSansJP`, `NotoSansSC`, `Twemoji`). Status: `pending`.
+- **T1** `[S6]` (`inline`) — Initialize Git (`main`), `.gitignore`, `LICENSE`, `AGENTS.md`, `odd/tasks/nebulosa-bot-rust.md`, Engram mirror, and baseline commit. Status: `done` (`d4fa54d`; Engram mirror pending — `nebulosabotrust` lacks runtime `session_id`/prior project context in store).
+- **T2** `[S6]` (`delegated: skills-scout`) — Install vetted external project-local skills into `.agents/skills/` and verify `archify doctor`. Status: `in_progress`.
+- **T3** `[S6]` (`delegated: twilight-skill-author`) — Create `.agents/skills/nebulosa-twilight-sqlx/SKILL.md` + Context7 reference sheets and register in `AGENTS.md`. Status: `in_progress`.
+- **T4** `[S2]` (`delegated: assets-builder`) — Design SVG/WebP banana variants (`banana_01..05.webp`, `dorada.webp`), optimize `Nebulosa-4x4`/`Nebulosa-Banner`, and add CJK+Emoji open-license fonts (`Inter` Bold/SemiBold, `NotoSansJP`, `NotoSansSC`, `Twemoji`). Status: `in_progress`.
 - **T5** `[S3]` (`delegated`) — Scaffold Cargo workspace (`nebulosa-domain`, `nebulosa-app`, `nebulosa-db`, `nebulosa-render`, `nebulosa-discord`, `nebulosa-cli`), strict Clippy lints, `.env.example`, and CI/Pterodactyl build workflow. Status: `pending`.
 - **T6** `[S1, S2, S3]` (`delegated`) — Vertical Phase 1: Core domain (RBAC, GuildConfig, i18n Fluent 4-locale + `set_use_isolating(false)` + uncovered glyph test, Moka L1 cache) + CLI (`setup`, `doctor`, `run`). Status: `pending`.
 - **T7** `[S4]` (`delegated`) — Vertical Phase 2: Dual-DB persistence (`turso 0.8.4` local schema + migrations + `sync_outbox`, `sqlx 0.9.1` Supabase Postgres migrations + idempotent async mirror + cold-start hydration + CTE retention). Status: `pending`.
