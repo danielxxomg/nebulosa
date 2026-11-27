@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="b5-peel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#9B5DE5"/>
+      <stop offset="100%" stop-color="#4C1D95"/>
+    </linearGradient>
+    <linearGradient id="b5-flap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F3E8FF"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Mystic crescent moon & starlight -->
+  <path d="M114 96 A24 24 0 1 0 136 130 A18 18 0 1 1 114 96 Z" fill="#FF2E97"/>
+  <path d="M448 164 L453 178 L467 183 L453 188 L448 202 L443 188 L429 183 L443 178 Z" fill="#00E5FF"/>
+  <path d="M102 310 L106 322 L118 326 L106 330 L102 342 L98 330 L86 326 L98 322 Z" fill="#A855F7"/>
+  <circle cx="442" cy="96" r="4.5" fill="#FDE047"/>
+
+  <g transform="translate(32, 34) scale(0.87)">
+    <!-- Exposed luminous fruit -->
+    <path d="M300 268 C332 204 358 134 368 62 C376 22 412 18 430 42 C454 78 446 196 394 282 Z" fill="#FEF3C7"/>
+    <path d="M396 116 C408 92 422 80 428 96 C432 146 410 222 372 276 L340 264 C370 218 386 164 396 116 Z" fill="#FDE68A"/>
+
+    <!-- Back peel collar -->
+    <path d="M352 246 C384 244 406 258 408 282 L360 286 Z" fill="#5B21B6"/>
+
+    <!-- Main deep-nebula body -->
+    <path d="M276 244 C208 308 118 378 38 424 C10 442 14 470 50 478 C154 498 286 446 394 336 C370 284 326 254 276 244 Z" fill="url(#b5-peel)"/>
+    <path d="M244 294 C180 348 112 394 64 426 C52 436 62 448 84 446 C164 440 242 396 292 332 C304 312 268 276 244 294 Z" fill="#9B5DE5"/>
+
+    <!-- Nebula stardust flecks -->
+    <circle cx="142" cy="410" r="4" fill="#FDE047"/>
+    <circle cx="188" cy="378" r="3" fill="#00E5FF"/>
+    <circle cx="236" cy="348" r="4.5" fill="#FF2E97"/>
+    <circle cx="282" cy="316" r="3" fill="#FFFFFF" opacity="0.9"/>
+    <circle cx="192" cy="434" r="3.5" fill="#00E5FF"/>
+    <circle cx="246" cy="402" r="3" fill="#FDE047"/>
+
+    <!-- Blossom tip -->
+    <ellipse cx="29" cy="449" rx="14" ry="12" transform="rotate(-18 29 449)" fill="#FF2E97"/>
+
+    <!-- Left curling peel flap -->
+    <path d="M306 232 C264 156 132 144 82 222 C74 236 74 252 62 266 C56 276 68 292 88 284 C118 268 156 218 228 212 C258 212 276 232 276 258 L306 232 Z" fill="url(#b5-flap)"/>
+    <path d="M226 212 C260 212 280 232 284 268 L234 282 C258 256 258 228 226 212 Z" fill="#5B21B6"/>
+
+    <!-- Mystic purple stem -->
+    <path d="M334 466 L262 480 L268 506 L340 492 Z" fill="#A855F7"/>
+    <ellipse cx="262" cy="493" rx="15" ry="14" fill="#3B0764"/>
+    <!-- Right curling peel flap -->
+    <path d="M312 274 C368 262 448 308 462 396 C470 462 426 496 346 494 L322 488 C320 478 322 470 326 466 C362 452 386 426 384 396 C380 338 342 304 304 288 Z" fill="url(#b5-flap)"/>
+    <path d="M348 464 C336 466 326 470 320 476 C318 484 320 490 324 494 L348 494 C354 484 353 472 348 464 Z" fill="#5B21B6"/>
+
+    <!-- Nebulosa Mystic Eye Headband -->
+    <path d="M362 70 C388 76 416 78 442 74 L444 96 C416 100 388 98 358 92 Z" fill="#3B0764"/>
+    <!-- Mini Eye Emblem -->
+    <path d="M384 84 Q401 72 418 84 Q401 96 384 84 Z" fill="#FF2E97"/>
+    <circle cx="401" cy="84" r="5" fill="#00E5FF"/>
+    <ellipse cx="401" cy="84" rx="1.8" ry="4.2" fill="#1E1038"/>
+
+    <!-- Cool Mystic Eyes & Smile -->
+    <circle cx="376" cy="126" r="8" fill="#3B0764"/>
+    <circle cx="374" cy="123" r="3" fill="#00E5FF"/>
+    <circle cx="416" cy="128" r="8" fill="#3B0764"/>
+    <circle cx="414" cy="125" r="3" fill="#00E5FF"/>
+    <path d="M383 150 Q395 158 408 150" fill="none" stroke="#4C1D95" stroke-width="4.5" stroke-linecap="round"/>
+  </g>
+</svg>

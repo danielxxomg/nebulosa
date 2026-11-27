@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="b3-peel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE066"/>
+      <stop offset="100%" stop-color="#FFCA28"/>
+    </linearGradient>
+    <radialGradient id="b3-dome" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="60%" stop-color="#00E5FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#9B5DE5" stop-opacity="0.28"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Floating mini planet & stars -->
+  <circle cx="104" cy="116" r="18" fill="#9B5DE5"/>
+  <ellipse cx="104" cy="116" rx="34" ry="9" transform="rotate(-22 104 116)" fill="none" stroke="#00E5FF" stroke-width="4.5"/>
+  <path d="M454 206 L458 218 L470 222 L458 226 L454 238 L450 226 L438 222 L450 218 Z" fill="#00E5FF"/>
+  <path d="M98 318 L102 328 L112 332 L102 336 L98 346 L94 336 L84 332 L94 328 Z" fill="#FF2E97"/>
+  <circle cx="176" cy="82" r="4" fill="#FDE047"/>
+
+  <g transform="translate(32, 34) scale(0.87)">
+    <!-- Exposed upper fruit -->
+    <path d="M300 268 C332 204 358 134 368 62 C376 22 412 18 430 42 C454 78 446 196 394 282 Z" fill="#FFF1C2"/>
+    <path d="M396 116 C408 92 422 80 428 96 C432 146 410 222 372 276 L340 264 C370 218 386 164 396 116 Z" fill="#FFE08A"/>
+
+    <!-- Back peel collar -->
+    <path d="M352 246 C384 244 406 258 408 282 L360 286 Z" fill="#FFCC33"/>
+
+    <!-- Main banana body -->
+    <path d="M276 244 C208 308 118 378 38 424 C10 442 14 470 50 478 C154 498 286 446 394 336 C370 284 326 254 276 244 Z" fill="url(#b3-peel)"/>
+    <path d="M244 294 C180 348 112 394 64 426 C52 436 62 448 84 446 C164 440 242 396 292 332 C304 312 268 276 244 294 Z" fill="#FFE89E"/>
+
+    <!-- Cosmic space patch on peel -->
+    <circle cx="194" cy="396" r="22" fill="#6D28D9"/>
+    <path d="M194 380 L199 391 L210 396 L199 401 L194 412 L189 401 L178 396 L189 391 Z" fill="#00E5FF"/>
+
+    <!-- Blossom tip -->
+    <ellipse cx="29" cy="449" rx="14" ry="12" transform="rotate(-18 29 449)" fill="#B56347"/>
+
+    <!-- Left curling peel flap -->
+    <path d="M306 232 C264 156 132 144 82 222 C74 236 74 252 62 266 C56 276 68 292 88 284 C118 268 156 218 228 212 C258 212 276 232 276 258 L306 232 Z" fill="#FFECB8"/>
+    <path d="M226 212 C260 212 280 232 284 268 L234 282 C258 256 258 228 226 212 Z" fill="#FFC82C"/>
+
+    <!-- Green stem -->
+    <path d="M334 466 L262 480 L268 506 L340 492 Z" fill="#98D26B"/>
+    <ellipse cx="262" cy="493" rx="15" ry="14" fill="#326917"/>
+    <!-- Right curling peel flap -->
+    <path d="M312 274 C368 262 448 308 462 396 C470 462 426 496 346 494 L322 488 C320 478 322 470 326 466 C362 452 386 426 384 396 C380 338 342 304 304 288 Z" fill="#FFECB8"/>
+    <path d="M348 464 C336 466 326 470 320 476 C318 484 320 490 324 494 L348 494 C354 484 353 472 348 464 Z" fill="#FFC82C"/>
+
+    <!-- Astronaut face inside helmet -->
+    <path d="M368 106 Q377 95 386 106" fill="none" stroke="#2E1065" stroke-width="5" stroke-linecap="round"/>
+    <path d="M406 108 Q415 97 424 108" fill="none" stroke="#2E1065" stroke-width="5" stroke-linecap="round"/>
+    <circle cx="395" cy="128" r="7" fill="#FF2E97"/>
+
+    <!-- Glass Space Helmet Dome -->
+    <circle cx="398" cy="112" r="88" fill="url(#b3-dome)" stroke="#00E5FF" stroke-width="5"/>
+    <!-- Helmet gloss arc -->
+    <path d="M338 74 A72 72 0 0 1 394 40" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" opacity="0.75"/>
+    <!-- Helmet antenna -->
+    <line x1="406" y1="24" x2="412" y2="-2" stroke="#9B5DE5" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="412" cy="-4" r="9" fill="#FF2E97"/>
+    <!-- Tech collar ring -->
+    <path d="M322 174 C362 198 424 202 458 182" fill="none" stroke="#6D28D9" stroke-width="18" stroke-linecap="round"/>
+    <path d="M322 174 C362 198 424 202 458 182" fill="none" stroke="#00E5FF" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="392" cy="192" r="6" fill="#FF2E97"/>
+  </g>
+</svg>

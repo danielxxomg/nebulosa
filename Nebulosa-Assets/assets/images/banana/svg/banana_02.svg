@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="b2-peel" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFCA28"/>
+      <stop offset="72%" stop-color="#FFE066"/>
+      <stop offset="100%" stop-color="#E879F9"/>
+    </linearGradient>
+    <linearGradient id="b2-flap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5D0FE"/>
+      <stop offset="55%" stop-color="#FFECB8"/>
+      <stop offset="100%" stop-color="#FFE49E"/>
+    </linearGradient>
+    <linearGradient id="b2-ring" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00E5FF"/>
+      <stop offset="50%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#FF2E97"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Orbiting cosmic ring back half -->
+  <path d="M322 86 C356 54 432 48 468 74" fill="none" stroke="url(#b2-ring)" stroke-width="8" stroke-linecap="round" opacity="0.75"/>
+
+  <!-- Cute starlight sparkles -->
+  <path d="M98 112 L105 132 L125 139 L105 146 L98 166 L91 146 L71 139 L91 132 Z" fill="#FF2E97"/>
+  <path d="M448 214 L453 228 L467 233 L453 238 L448 252 L443 238 L429 233 L443 228 Z" fill="#00E5FF"/>
+  <path d="M168 92 L172 104 L184 108 L172 112 L168 124 L164 112 L152 108 L164 104 Z" fill="#FDE047"/>
+  <circle cx="88" cy="336" r="5" fill="#A855F7"/>
+  <circle cx="456" cy="142" r="4" fill="#FDE047"/>
+
+  <g transform="translate(32, 34) scale(0.87)">
+    <!-- Exposed fruit -->
+    <path d="M300 268 C332 204 358 134 368 62 C376 22 412 18 430 42 C454 78 446 196 394 282 Z" fill="#FFF3C8"/>
+    <path d="M396 116 C408 92 422 80 428 96 C432 146 410 222 372 276 L340 264 C370 218 386 164 396 116 Z" fill="#FFE294"/>
+
+    <!-- Back peel collar -->
+    <path d="M352 246 C384 244 406 258 408 282 L360 286 Z" fill="#C084FC"/>
+
+    <!-- Main banana body -->
+    <path d="M276 244 C208 308 118 378 38 424 C10 442 14 470 50 478 C154 498 286 446 394 336 C370 284 326 254 276 244 Z" fill="url(#b2-peel)"/>
+    <path d="M244 294 C180 348 112 394 64 426 C52 436 62 448 84 446 C164 440 242 396 292 332 C304 312 268 276 244 294 Z" fill="#FFE99E"/>
+
+    <!-- Blossom tip -->
+    <ellipse cx="29" cy="449" rx="14" ry="12" transform="rotate(-18 29 449)" fill="#A855F7"/>
+
+    <!-- Left curling peel flap -->
+    <path d="M306 232 C264 156 132 144 82 222 C74 236 74 252 62 266 C56 276 68 292 88 284 C118 268 156 218 228 212 C258 212 276 232 276 258 L306 232 Z" fill="url(#b2-flap)"/>
+    <path d="M226 212 C260 212 280 232 284 268 L234 282 C258 256 258 228 226 212 Z" fill="#F59E0B" opacity="0.85"/>
+
+    <!-- Green stem -->
+    <path d="M334 466 L262 480 L268 506 L340 492 Z" fill="#98D26B"/>
+    <ellipse cx="262" cy="493" rx="15" ry="14" fill="#326917"/>
+    <!-- Right curling peel flap -->
+    <path d="M312 274 C368 262 448 308 462 396 C470 462 426 496 346 494 L322 488 C320 478 322 470 326 466 C362 452 386 426 384 396 C380 338 342 304 304 288 Z" fill="#FFECB8"/>
+    <path d="M348 464 C336 466 326 470 320 476 C318 484 320 490 324 494 L348 494 C354 484 353 472 348 464 Z" fill="#FFC82C"/>
+
+    <!-- Cute Kawaii Starry Face -->
+    <circle cx="372" cy="118" r="10" fill="#2E1065"/>
+    <circle cx="369" cy="114" r="4" fill="#FFFFFF"/>
+    <circle cx="375" cy="121" r="2.2" fill="#00E5FF"/>
+
+    <circle cx="416" cy="122" r="10" fill="#2E1065"/>
+    <circle cx="413" cy="118" r="4" fill="#FFFFFF"/>
+    <circle cx="419" cy="125" r="2.2" fill="#00E5FF"/>
+
+    <!-- Rosy cheeks -->
+    <ellipse cx="354" cy="134" rx="9" ry="5" fill="#FF2E97" opacity="0.7"/>
+    <ellipse cx="429" cy="138" rx="9" ry="5" fill="#FF2E97" opacity="0.7"/>
+
+    <!-- Happy grin -->
+    <path d="M380 138 Q393 158 408 140 Z" fill="#2E1065"/>
+    <path d="M386 146 Q393 154 401 147" fill="#FF2E97"/>
+  </g>
+
+  <!-- Orbiting cosmic ring front half -->
+  <path d="M322 86 C350 112 432 104 468 74" fill="none" stroke="url(#b2-ring)" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="455" cy="82" r="6" fill="#00E5FF"/>
+</svg>

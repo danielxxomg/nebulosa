@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="gd-aura" cx="50%" cy="52%" r="48%">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#F59E0B" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gd-peel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="55%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="gd-flap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF9C3"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+    <linearGradient id="gd-fruit" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#FACC15"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Soft golden radiant aura (100% transparent at border) -->
+  <circle cx="256" cy="264" r="244" fill="url(#gd-aura)"/>
+
+  <!-- Crisp celestial starburst rays behind banana -->
+  <g transform="translate(268, 254)" opacity="0.5">
+    <polygon points="0,-206 14,-32 0,0 -14,-32" fill="#FEF08A"/>
+    <polygon points="0,206 14,32 0,0 -14,32" fill="#FEF08A"/>
+    <polygon points="-206,0 -32,14 0,0 -32,-14" fill="#FEF08A"/>
+    <polygon points="206,0 32,14 0,0 32,-14" fill="#FEF08A"/>
+    <polygon points="-145,-145 -18,-28 0,0 -28,-18" fill="#FDE047"/>
+    <polygon points="145,145 18,28 0,0 28,18" fill="#FDE047"/>
+    <polygon points="145,-145 28,-18 0,0 18,-28" fill="#FDE047"/>
+    <polygon points="-145,145 -28,18 0,0 -18,28" fill="#FDE047"/>
+  </g>
+
+  <!-- Twinkling Starlight Sparkles -->
+  <path d="M96 100 L104 124 L128 132 L104 140 L96 164 L88 140 L64 132 L88 124 Z" fill="#FDE047"/>
+  <path d="M450 184 L456 202 L474 208 L456 214 L450 232 L444 214 L426 208 L444 202 Z" fill="#FDE047"/>
+  <path d="M450 194 L453 205 L464 208 L453 211 L450 222 L447 211 L436 208 L447 205 Z" fill="#FFFFFF"/>
+  <path d="M88 308 L93 323 L108 328 L93 333 L88 348 L83 333 L68 328 L83 323 Z" fill="#00E5FF"/>
+  <path d="M436 332 L440 344 L452 348 L440 352 L436 364 L432 352 L420 348 L432 344 Z" fill="#FF2E97"/>
+  <circle cx="174" cy="96" r="5" fill="#FDE047"/>
+  <circle cx="318" cy="70" r="4" fill="#F59E0B"/>
+
+  <g transform="translate(32, 42) scale(0.86)">
+    <!-- Radiant Golden Crown floating above fruit -->
+    <g transform="translate(352, -16) rotate(8)">
+      <polygon points="12,48 6,10 32,28 52,2 72,28 98,10 92,48" fill="#F59E0B"/>
+      <polygon points="16,44 12,16 32,32 52,8 72,32 92,16 88,44" fill="#FDE047"/>
+      <circle cx="52" cy="32" r="6" fill="#FF2E97"/>
+      <circle cx="28" cy="36" r="4" fill="#00E5FF"/>
+      <circle cx="76" cy="36" r="4" fill="#00E5FF"/>
+    </g>
+
+    <!-- Exposed glowing golden banana fruit -->
+    <path d="M300 268 C332 204 358 134 368 62 C376 22 412 18 430 42 C454 78 446 196 394 282 Z" fill="url(#gd-fruit)"/>
+    <path d="M396 116 C408 92 422 80 428 96 C432 146 410 222 372 276 L340 264 C370 218 386 164 396 116 Z" fill="#FBBF24" opacity="0.65"/>
+
+    <!-- Back golden peel collar -->
+    <path d="M352 246 C384 244 406 258 408 282 L360 286 Z" fill="#D97706"/>
+
+    <!-- Main metallic gold banana body -->
+    <path d="M276 244 C208 308 118 378 38 424 C10 442 14 470 50 478 C154 498 286 446 394 336 C370 284 326 254 276 244 Z" fill="url(#gd-peel)"/>
+    <!-- Specular golden gleam -->
+    <path d="M244 294 C180 348 112 394 64 426 C52 436 62 448 84 446 C164 440 242 396 292 332 C304 312 268 276 244 294 Z" fill="#FEF08A"/>
+    <path d="M126 396 C174 366 218 334 252 304 C258 300 264 306 258 312 C226 344 180 376 132 406 C124 410 120 400 126 396 Z" fill="#FFFFFF" opacity="0.7"/>
+
+    <!-- Blossom tip -->
+    <ellipse cx="29" cy="449" rx="14" ry="12" transform="rotate(-18 29 449)" fill="#B45309"/>
+
+    <!-- Left curling golden peel flap -->
+    <path d="M306 232 C264 156 132 144 82 222 C74 236 74 252 62 266 C56 276 68 292 88 284 C118 268 156 218 228 212 C258 212 276 232 276 258 L306 232 Z" fill="url(#gd-flap)"/>
+    <path d="M226 212 C260 212 280 232 284 268 L234 282 C258 256 258 228 226 212 Z" fill="#D97706"/>
+
+    <!-- Golden stem -->
+    <path d="M334 466 L262 480 L268 506 L340 492 Z" fill="#F59E0B"/>
+    <ellipse cx="262" cy="493" rx="15" ry="14" fill="#92400E"/>
+    <!-- Right curling golden peel flap -->
+    <path d="M312 274 C368 262 448 308 462 396 C470 462 426 496 346 494 L322 488 C320 478 322 470 326 466 C362 452 386 426 384 396 C380 338 342 304 304 288 Z" fill="url(#gd-flap)"/>
+    <path d="M348 464 C336 466 326 470 320 476 C318 484 320 490 324 494 L348 494 C354 484 353 472 348 464 Z" fill="#D97706"/>
+
+    <!-- Dazzling Golden Star Eyes & Proud Smile -->
+    <path d="M372 98 L376 110 L388 114 L376 118 L372 130 L368 118 L356 114 L368 110 Z" fill="#92400E"/>
+    <path d="M416 100 L420 112 L432 116 L420 120 L416 132 L412 120 L400 116 L412 112 Z" fill="#92400E"/>
+    <path d="M380 144 Q394 162 410 144" fill="none" stroke="#92400E" stroke-width="5.5" stroke-linecap="round"/>
+  </g>
+</svg>

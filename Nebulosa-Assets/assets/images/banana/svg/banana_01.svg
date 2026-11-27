@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="b1-peel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE066"/>
+      <stop offset="100%" stop-color="#FFCA28"/>
+    </linearGradient>
+    <linearGradient id="b1-visor" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00E5FF"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Floating cosmic starlight sparkles -->
+  <path d="M104 94 L110 112 L128 118 L110 124 L104 142 L98 124 L80 118 L98 112 Z" fill="#00E5FF"/>
+  <path d="M446 184 L450 196 L462 200 L450 204 L446 216 L442 204 L430 200 L442 196 Z" fill="#FF2E97"/>
+  <path d="M126 318 L129 327 L138 330 L129 333 L126 342 L123 333 L114 330 L123 327 Z" fill="#9B5DE5"/>
+  <circle cx="430" cy="86" r="5" fill="#A855F7"/>
+  <circle cx="72" cy="176" r="4" fill="#00E5FF" opacity="0.8"/>
+
+  <g transform="translate(32, 34) scale(0.87)">
+    <!-- Exposed upper banana fruit -->
+    <path d="M300 268 C332 204 358 134 368 62 C376 22 412 18 430 42 C454 78 446 196 394 282 Z" fill="#FFF1C2"/>
+    <path d="M396 116 C408 92 422 80 428 96 C432 146 410 222 372 276 L340 264 C370 218 386 164 396 116 Z" fill="#FFE08A"/>
+
+    <!-- Back peel collar -->
+    <path d="M352 246 C384 244 406 258 408 282 L360 286 Z" fill="#FFCC33"/>
+
+    <!-- Main banana body -->
+    <path d="M276 244 C208 308 118 378 38 424 C10 442 14 470 50 478 C154 498 286 446 394 336 C370 284 326 254 276 244 Z" fill="url(#b1-peel)"/>
+    <!-- Soft inner highlight -->
+    <path d="M244 294 C180 348 112 394 64 426 C52 436 62 448 84 446 C164 440 242 396 292 332 C304 312 268 276 244 294 Z" fill="#FFE89E"/>
+
+    <!-- Cosmic purple-cyan circuit motif on peel -->
+    <path d="M126 426 L186 394 L216 394 L244 368" fill="none" stroke="#9B5DE5" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="126" cy="426" r="6" fill="#00E5FF"/>
+    <circle cx="244" cy="368" r="6" fill="#FF2E97"/>
+    <path d="M168 446 L236 424 L268 394" fill="none" stroke="#00E5FF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+    <circle cx="268" cy="394" r="5" fill="#9B5DE5"/>
+
+    <!-- Blossom tip -->
+    <ellipse cx="29" cy="449" rx="14" ry="12" transform="rotate(-18 29 449)" fill="#B56347"/>
+
+    <!-- Left curling peel flap -->
+    <path d="M306 232 C264 156 132 144 82 222 C74 236 74 252 62 266 C56 276 68 292 88 284 C118 268 156 218 228 212 C258 212 276 232 276 258 L306 232 Z" fill="#FFECB8"/>
+    <path d="M226 212 C260 212 280 232 284 268 L234 282 C258 256 258 228 226 212 Z" fill="#FFC82C"/>
+
+    <!-- Green stem (tucked cleanly under peel cuff) -->
+    <path d="M334 466 L262 480 L268 506 L340 492 Z" fill="#98D26B"/>
+    <ellipse cx="262" cy="493" rx="15" ry="14" fill="#326917"/>
+    <!-- Right-front curling peel flap -->
+    <path d="M312 274 C368 262 448 308 462 396 C470 462 426 496 346 494 L322 488 C320 478 322 470 326 466 C362 452 386 426 384 396 C380 338 342 304 304 288 Z" fill="#FFECB8"/>
+    <path d="M348 464 C336 466 326 470 320 476 C318 484 320 490 324 494 L348 494 C354 484 353 472 348 464 Z" fill="#FFC82C"/>
+
+    <!-- Cosmic Cyber Visor on exposed fruit -->
+    <path d="M342 104 C378 96 422 98 446 108 L442 146 C416 154 374 154 334 142 Z" fill="#1E1038"/>
+    <path d="M348 110 C380 104 416 106 438 114 L435 140 C412 147 376 146 342 136 Z" fill="url(#b1-visor)"/>
+    <!-- Visor glass sheen -->
+    <path d="M358 112 L374 111 L356 138 L346 136 Z" fill="#FFFFFF" opacity="0.65"/>
+    <path d="M384 111 L392 111 L374 141 L366 140 Z" fill="#FFFFFF" opacity="0.45"/>
+    <!-- Visor side tech dot -->
+    <circle cx="337" cy="124" r="5" fill="#FF2E97"/>
+    <!-- Confident smirk -->
+    <path d="M372 174 C386 182 404 180 414 170" fill="none" stroke="#4C1D95" stroke-width="5" stroke-linecap="round"/>
+  </g>
+</svg>
