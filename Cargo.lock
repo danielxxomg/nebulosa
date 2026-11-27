@@ -2596,6 +2596,7 @@ dependencies = [
 name = "nebulosa-render"
 version = "0.1.0"
 dependencies = [
+ "fluent",
  "nebulosa-app",
  "nebulosa-domain",
  "takumi",

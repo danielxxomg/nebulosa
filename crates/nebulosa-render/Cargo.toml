@@ -9,6 +9,7 @@ license.workspace = true
 nebulosa-domain.workspace = true
 nebulosa-app.workspace = true
 takumi.workspace = true
+fluent.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
