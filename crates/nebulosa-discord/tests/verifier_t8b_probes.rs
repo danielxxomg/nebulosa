@@ -125,14 +125,14 @@ fn build_deps() -> Result<(BotDependencies, Arc<SpyGuildRepo>), Box<dyn std::err
     let caches = NebulosaCaches::new(64, 64);
     let translator = Arc::new(Translator::new()?);
     let guild_configs = Arc::new(GuildConfigService::new(repo.clone(), caches.clone()));
-    let deps = BotDependencies {
+    let deps = BotDependencies::new(
         guild_configs,
-        help_catalog: Arc::new(HelpCatalog::standard()),
+        Arc::new(HelpCatalog::standard()),
         translator,
         caches,
-        storage: Arc::new(StubStorage),
-        renderer: Arc::new(StubRenderer),
-    };
+        Arc::new(StubStorage),
+        Arc::new(StubRenderer),
+    );
     Ok((deps, repo))
 }
 

@@ -17,7 +17,7 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ApplicationMarker, GuildMarker};
 
 use crate::commands::{dispatch_interaction, registered_commands};
-use crate::{BotDependencies, DiscordError, DiscordRuntimeConfig};
+use crate::{BotDependencies, DiscordError, DiscordRuntimeConfig, TwilightRestAdapter};
 
 const SHARD_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -112,10 +112,21 @@ impl fmt::Debug for DiscordBot {
 }
 
 impl DiscordBot {
-    /// Creates a new [`DiscordBot`] facade from `config` and `deps`.
+    /// Creates a new [`DiscordBot`] facade from `config` and `deps`, binding default
+    /// [`TwilightRestAdapter`] ports when not explicitly injected by tests.
     #[must_use]
-    pub fn new(config: DiscordRuntimeConfig, deps: BotDependencies) -> Self {
+    pub fn new(config: DiscordRuntimeConfig, mut deps: BotDependencies) -> Self {
         let http = Arc::new(HttpClient::new(config.token.clone()));
+        let rest = Arc::new(TwilightRestAdapter::new(Arc::clone(&http)));
+        if deps.gateway.is_none() {
+            deps.gateway = Some(Arc::clone(&rest) as Arc<dyn nebulosa_app::DiscordGatewayPort>);
+        }
+        if deps.card_delivery.is_none() {
+            deps.card_delivery = Some(Arc::clone(&rest) as Arc<dyn nebulosa_app::CardDeliveryPort>);
+        }
+        if deps.channel_admin.is_none() {
+            deps.channel_admin = Some(rest as Arc<dyn nebulosa_app::TicketChannelPort>);
+        }
         Self {
             config,
             deps,

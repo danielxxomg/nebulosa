@@ -7,7 +7,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use nebulosa_app::{
-    CardRenderPort, GuildConfigService, HelpCatalog, NebulosaCaches, StoragePort, Translator,
+    AuditLogRepo, CardDeliveryPort, CardRenderPort, DiscordGatewayPort, EconomyRepo,
+    GuildConfigService, HelpCatalog, ModerationRepo, NebulosaCaches, StoragePort,
+    TicketChannelPort, TicketRepo, TranscriptStore, Translator,
 };
 use nebulosa_domain::{GuildId, Locale};
 
@@ -50,6 +52,108 @@ pub struct BotDependencies {
     pub storage: Arc<dyn StoragePort>,
     /// Card rendering capability & pipeline port.
     pub renderer: Arc<dyn CardRenderPort>,
+    /// Optional moderation infractions repository port.
+    pub moderation_repo: Option<Arc<dyn ModerationRepo>>,
+    /// Optional support ticket lifecycle & categories repository port.
+    pub ticket_repo: Option<Arc<dyn TicketRepo>>,
+    /// Optional gzip-compressed ticket transcript archive store.
+    pub transcripts: Option<Arc<dyn TranscriptStore>>,
+    /// Optional member economy, XP & leaderboard repository port.
+    pub economy_repo: Option<Arc<dyn EconomyRepo>>,
+    /// Optional structured guild audit log repository port.
+    pub audit_repo: Option<Arc<dyn AuditLogRepo>>,
+    /// Optional Discord REST gateway outbound port (DMs, timeouts, bans, role sync).
+    pub gateway: Option<Arc<dyn DiscordGatewayPort>>,
+    /// Optional rich Components V2 card and file delivery port.
+    pub card_delivery: Option<Arc<dyn CardDeliveryPort>>,
+    /// Optional ticket channel creation, lock/unlock, and message archival port.
+    pub channel_admin: Option<Arc<dyn TicketChannelPort>>,
+}
+
+impl BotDependencies {
+    /// Creates [`BotDependencies`] with required core services and optional vertical ports unset.
+    #[must_use]
+    pub fn new(
+        guild_configs: Arc<GuildConfigService>,
+        help_catalog: Arc<HelpCatalog>,
+        translator: Arc<Translator>,
+        caches: NebulosaCaches,
+        storage: Arc<dyn StoragePort>,
+        renderer: Arc<dyn CardRenderPort>,
+    ) -> Self {
+        Self {
+            guild_configs,
+            help_catalog,
+            translator,
+            caches,
+            storage,
+            renderer,
+            moderation_repo: None,
+            ticket_repo: None,
+            transcripts: None,
+            economy_repo: None,
+            audit_repo: None,
+            gateway: None,
+            card_delivery: None,
+            channel_admin: None,
+        }
+    }
+
+    /// Attaches the [`ModerationRepo`] port.
+    #[must_use]
+    pub fn with_moderation_repo(mut self, repo: Arc<dyn ModerationRepo>) -> Self {
+        self.moderation_repo = Some(repo);
+        self
+    }
+
+    /// Attaches the [`TicketRepo`] port.
+    #[must_use]
+    pub fn with_ticket_repo(mut self, repo: Arc<dyn TicketRepo>) -> Self {
+        self.ticket_repo = Some(repo);
+        self
+    }
+
+    /// Attaches the [`TranscriptStore`] port.
+    #[must_use]
+    pub fn with_transcripts(mut self, store: Arc<dyn TranscriptStore>) -> Self {
+        self.transcripts = Some(store);
+        self
+    }
+
+    /// Attaches the [`EconomyRepo`] port.
+    #[must_use]
+    pub fn with_economy_repo(mut self, repo: Arc<dyn EconomyRepo>) -> Self {
+        self.economy_repo = Some(repo);
+        self
+    }
+
+    /// Attaches the [`AuditLogRepo`] port.
+    #[must_use]
+    pub fn with_audit_repo(mut self, repo: Arc<dyn AuditLogRepo>) -> Self {
+        self.audit_repo = Some(repo);
+        self
+    }
+
+    /// Attaches the [`DiscordGatewayPort`] outbound REST port.
+    #[must_use]
+    pub fn with_gateway(mut self, gateway: Arc<dyn DiscordGatewayPort>) -> Self {
+        self.gateway = Some(gateway);
+        self
+    }
+
+    /// Attaches the [`CardDeliveryPort`] outbound REST port.
+    #[must_use]
+    pub fn with_card_delivery(mut self, card_delivery: Arc<dyn CardDeliveryPort>) -> Self {
+        self.card_delivery = Some(card_delivery);
+        self
+    }
+
+    /// Attaches the [`TicketChannelPort`] outbound REST port.
+    #[must_use]
+    pub fn with_channel_admin(mut self, channel_admin: Arc<dyn TicketChannelPort>) -> Self {
+        self.channel_admin = Some(channel_admin);
+        self
+    }
 }
 
 impl fmt::Debug for BotDependencies {

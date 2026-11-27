@@ -9,7 +9,8 @@ use twilight_model::channel::message::{Component, MessageFlags};
 use twilight_model::http::interaction::InteractionResponse;
 use twilight_util::builder::interaction_response::{ChannelMessageBuilder, UpdateMessageBuilder};
 use twilight_util::builder::message::{
-    ContainerBuilder, SectionBuilder, SeparatorBuilder, TextDisplayBuilder, ThumbnailBuilder,
+    ContainerBuilder, FileDisplayBuilder, SectionBuilder, SeparatorBuilder, TextDisplayBuilder,
+    ThumbnailBuilder,
 };
 use twilight_validate::component::{COMPONENT_V2_COUNT, component_v2};
 
@@ -156,6 +157,48 @@ pub fn build_v2_card_attachment_components(
         }],
     });
     container = container.component(gallery);
+
+    let components = vec![Component::Container(container.build())];
+    validate_v2_components(&components)?;
+    Ok(components)
+}
+
+/// Builds a Components V2 container embedding a binary/archive file attachment via
+/// `FileDisplay` referencing `attachment://<filename>`.
+///
+/// # Errors
+///
+/// Returns [`DiscordError::Validation`] if `attachment_filename` is empty or
+/// component limits are violated.
+pub fn build_v2_file_attachment_components(
+    summary_markdown: &str,
+    attachment_filename: &str,
+    accent_color: u32,
+) -> Result<Vec<Component>, DiscordError> {
+    let trimmed_filename = attachment_filename.trim();
+    if trimmed_filename.is_empty() {
+        return Err(DiscordError::Validation(
+            "attachment filename cannot be empty".to_owned(),
+        ));
+    }
+
+    let mut container = ContainerBuilder::new().accent_color(Some(accent_color));
+    if !summary_markdown.trim().is_empty() {
+        container = container.component(
+            TextDisplayBuilder::new(truncate_chars(summary_markdown.trim(), 2_000)).build(),
+        );
+        container = container.component(
+            SeparatorBuilder::new()
+                .spacing(SeparatorSpacingSize::Small)
+                .divider(true)
+                .build(),
+        );
+    }
+
+    let file = Component::File(
+        FileDisplayBuilder::new(unfurled_media(format!("attachment://{trimmed_filename}"))).build(),
+    );
+    container = container.component(file);
 
     let components = vec![Component::Container(container.build())];
     validate_v2_components(&components)?;

@@ -217,14 +217,19 @@ async fn run_live_runtime(cfg: &LoadedRuntimeConfig) -> Result<(), Box<dyn std::
     ));
     let help_catalog = Arc::new(HelpCatalog::standard());
 
-    let deps = BotDependencies {
+    let deps = BotDependencies::new(
         guild_configs,
         help_catalog,
         translator,
         caches,
-        storage: Arc::clone(&db) as Arc<dyn nebulosa_app::StoragePort>,
+        Arc::clone(&db) as Arc<dyn nebulosa_app::StoragePort>,
         renderer,
-    };
+    )
+    .with_moderation_repo(Arc::clone(&db) as Arc<dyn nebulosa_app::ModerationRepo>)
+    .with_ticket_repo(Arc::clone(&db) as Arc<dyn nebulosa_app::TicketRepo>)
+    .with_transcripts(Arc::clone(&db) as Arc<dyn nebulosa_app::TranscriptStore>)
+    .with_economy_repo(Arc::clone(&db) as Arc<dyn nebulosa_app::EconomyRepo>)
+    .with_audit_repo(Arc::clone(&db) as Arc<dyn nebulosa_app::AuditLogRepo>);
 
     let signal_tx = shutdown_tx.clone();
     let signal_task = tokio::spawn(async move {

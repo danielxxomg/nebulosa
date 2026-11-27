@@ -1,5 +1,6 @@
 //! Discord Gateway, HTTP, minimal cache, RBAC, and Components V2 adapter (`twilight 0.18`).
 
+pub mod audit_pipeline;
 pub mod commands;
 pub mod components;
 pub mod config;
@@ -12,7 +13,8 @@ pub use commands::registered_commands;
 pub use components::{
     NEBULOSA_ACCENT_COLOR, NEBULOSA_ERROR_ACCENT_COLOR, NEBULOSA_ORCHID_COLOR,
     NEBULOSA_SUCCESS_ACCENT_COLOR, NEBULOSA_WARN_ACCENT_COLOR, build_stale_component_response,
-    build_v2_card_attachment_components, build_v2_status_components, validate_v2_components,
+    build_v2_card_attachment_components, build_v2_file_attachment_components,
+    build_v2_status_components, validate_v2_components,
 };
 pub use config::{BotDependencies, DiscordRuntimeConfig};
 pub use error::{DiscordError, build_ephemeral_error_response, map_error_message};

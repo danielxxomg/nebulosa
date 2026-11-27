@@ -1,9 +1,14 @@
 //! Native Components V2 slash commands, autocomplete, and component routing.
 
 pub mod doctor;
+pub mod economy;
+pub mod fun;
+pub mod greeting;
 pub mod help;
 pub mod info;
+pub mod moderation;
 pub mod setup;
+pub mod ticket;
 
 use nebulosa_domain::{GuildId, Locale};
 use twilight_cache_inmemory::DefaultInMemoryCache;
