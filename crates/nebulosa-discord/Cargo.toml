@@ -20,5 +20,9 @@ tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+wiremock.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true
