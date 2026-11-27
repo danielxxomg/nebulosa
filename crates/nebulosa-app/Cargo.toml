@@ -1,0 +1,19 @@
+[package]
+name = "nebulosa-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nebulosa-domain.workspace = true
+moka.workspace = true
+fluent.workspace = true
+fluent-bundle.workspace = true
+fluent-templates.workspace = true
+unic-langid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

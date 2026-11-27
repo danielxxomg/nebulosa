@@ -1,0 +1,24 @@
+[package]
+name = "nebulosa-discord"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nebulosa-domain.workspace = true
+nebulosa-app.workspace = true
+twilight-model.workspace = true
+twilight-http.workspace = true
+twilight-gateway.workspace = true
+twilight-cache-inmemory.workspace = true
+twilight-util.workspace = true
+twilight-validate.workspace = true
+twilight-interactions.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

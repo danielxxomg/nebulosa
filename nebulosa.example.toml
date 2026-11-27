@@ -1,0 +1,16 @@
+[runtime]
+default_locale = "es"
+
+[database]
+supabase_max_connections = 5
+outbox_batch_size = 100
+keepalive_interval_secs = 14400
+
+[render]
+max_concurrent_renders = 2
+animation_fps = 24
+
+[retention_days]
+transcripts = 90
+infractions = 365
+audit_logs = 90
