@@ -5,21 +5,34 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nebulosa_app::{
-    AppError, BoxFuture, CardFormat, ClockPort, DiscordGatewayPort, RenderedCard, SystemClock,
+    AppError, ArchivedAttachment, ArchivedMessage, BoxFuture, CardDeliveryPort, CardFormat,
+    ClockPort, CreateTicketChannelParams, DiscordGatewayPort, RenderedCard, SystemClock,
+    TicketChannelPort,
 };
 use nebulosa_domain::{ChannelId, DomainError, GuildId, MessageId, RoleId, UserId};
 use twilight_http::Client as HttpClient;
+use twilight_http::error::ErrorType;
 use twilight_http::request::AuditLogReason;
 use twilight_model::channel::message::{Component, MessageFlags};
+use twilight_model::channel::permission_overwrite::{
+    PermissionOverwrite as ChannelOverwrite, PermissionOverwriteType as ChannelOverwriteType,
+};
+use twilight_model::channel::{ChannelType, Message as TwMessage};
+use twilight_model::guild::Permissions;
 use twilight_model::http::attachment::Attachment;
+use twilight_model::http::permission_overwrite::{
+    PermissionOverwrite as HttpOverwrite, PermissionOverwriteType as HttpOverwriteType,
+};
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker};
+use twilight_model::id::marker::{
+    ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
+};
 use twilight_model::util::Timestamp;
 use twilight_util::builder::message::{ContainerBuilder, TextDisplayBuilder};
 
 use crate::components::{
-    NEBULOSA_ACCENT_COLOR, build_v2_card_attachment_components, truncate_chars,
-    validate_v2_components,
+    NEBULOSA_ACCENT_COLOR, build_v2_card_attachment_components,
+    build_v2_file_attachment_components, truncate_chars, validate_v2_components,
 };
 
 const MAX_DISCORD_TIMEOUT_SECS: u64 = 28 * 24 * 3600;
@@ -131,6 +144,323 @@ impl TwilightRestAdapter {
             .map_err(|err| AppError::Discord(err.to_string()))?;
         MessageId::new(message.id.get()).map_err(AppError::from)
     }
+
+    /// Sends a message with an attached file (`FileDisplay`) in Components V2.
+    async fn send_v2_file_internal(
+        &self,
+        channel_id: Id<ChannelMarker>,
+        summary_markdown: &str,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<MessageId, AppError> {
+        let components =
+            build_v2_file_attachment_components(summary_markdown, filename, NEBULOSA_ACCENT_COLOR)
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+        let attachments = [Attachment::from_bytes(filename.to_owned(), bytes, 1)];
+
+        let message = self
+            .http
+            .create_message(channel_id)
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(&components)
+            .attachments(&attachments)
+            .await
+            .map_err(|err| AppError::Discord(err.to_string()))?
+            .model()
+            .await
+            .map_err(|err| AppError::Discord(err.to_string()))?;
+        MessageId::new(message.id.get()).map_err(AppError::from)
+    }
+}
+
+impl CardDeliveryPort for TwilightRestAdapter {
+    fn send_rendered_card<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        title: Option<&'a str>,
+        body: &'a str,
+        card: &'a RenderedCard,
+        description: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<MessageId, AppError>> {
+        Box::pin(async move {
+            Self::send_rendered_card(self, channel_id, title, body, card, description).await
+        })
+    }
+
+    fn send_v2_file<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        summary_markdown: &'a str,
+        filename: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<MessageId, AppError>> {
+        Box::pin(async move {
+            self.send_v2_file_internal(tw_channel(channel_id), summary_markdown, filename, bytes)
+                .await
+        })
+    }
+
+    fn send_dm_v2_file<'a>(
+        &'a self,
+        user_id: UserId,
+        summary_markdown: &'a str,
+        filename: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let dm = self
+                .http
+                .create_private_channel(tw_user(user_id))
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?
+                .model()
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+            let _ = self
+                .send_v2_file_internal(dm.id, summary_markdown, filename, bytes)
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+impl TicketChannelPort for TwilightRestAdapter {
+    fn set_channel_locked<'a>(
+        &'a self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        locked: bool,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let channel = self
+                .http
+                .channel(tw_channel(channel_id))
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?
+                .model()
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+
+            let existing_everyone = channel
+                .permission_overwrites
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|ov| ov.id.get() == guild_id.get() && ov.kind == ChannelOverwriteType::Role);
+
+            let mut allow = existing_everyone.map_or(Permissions::empty(), |ov| ov.allow);
+            let mut deny = existing_everyone.map_or(Permissions::empty(), |ov| ov.deny);
+            if locked {
+                allow.remove(Permissions::SEND_MESSAGES);
+                deny.insert(Permissions::SEND_MESSAGES);
+            } else {
+                deny.remove(Permissions::SEND_MESSAGES);
+            }
+
+            let overwrite = HttpOverwrite {
+                allow: Some(allow),
+                deny: Some(deny),
+                id: Id::new(guild_id.get()),
+                kind: HttpOverwriteType::Role,
+            };
+            let req = self
+                .http
+                .update_channel_permission(tw_channel(channel_id), &overwrite);
+            with_optional_reason(req, reason)
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn create_ticket_channel<'a>(
+        &'a self,
+        params: CreateTicketChannelParams<'a>,
+    ) -> BoxFuture<'a, Result<ChannelId, AppError>> {
+        Box::pin(async move {
+            let member_allow = Permissions::VIEW_CHANNEL
+                | Permissions::SEND_MESSAGES
+                | Permissions::READ_MESSAGE_HISTORY
+                | Permissions::ATTACH_FILES
+                | Permissions::EMBED_LINKS;
+            let staff_allow = member_allow | Permissions::MANAGE_MESSAGES;
+
+            let mut overwrites = vec![
+                ChannelOverwrite {
+                    allow: Permissions::empty(),
+                    deny: Permissions::VIEW_CHANNEL,
+                    id: Id::new(params.guild_id.get()),
+                    kind: ChannelOverwriteType::Role,
+                },
+                ChannelOverwrite {
+                    allow: member_allow,
+                    deny: Permissions::empty(),
+                    id: Id::new(params.author_id.get()),
+                    kind: ChannelOverwriteType::Member,
+                },
+            ];
+
+            let mut seen_roles = BTreeSet::from([params.guild_id.get()]);
+            for role_id in params.staff_role_ids {
+                if seen_roles.insert(role_id.get()) {
+                    overwrites.push(ChannelOverwrite {
+                        allow: staff_allow,
+                        deny: Permissions::empty(),
+                        id: Id::new(role_id.get()),
+                        kind: ChannelOverwriteType::Role,
+                    });
+                }
+            }
+
+            let mut req = self
+                .http
+                .create_guild_channel(tw_guild(params.guild_id), params.channel_name)
+                .kind(ChannelType::GuildText)
+                .permission_overwrites(&overwrites);
+            if let Some(parent_id) = params.parent_category_id {
+                req = req.parent_id(tw_channel(parent_id));
+            }
+            if let Some(topic_text) = params.topic
+                && !topic_text.trim().is_empty()
+            {
+                req = req.topic(topic_text.trim());
+            }
+
+            let created = with_optional_reason(req, params.reason)
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?
+                .model()
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+            ChannelId::new(created.id.get()).map_err(AppError::from)
+        })
+    }
+
+    fn delete_channel<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let req = self.http.delete_channel(tw_channel(channel_id));
+            with_optional_reason(req, reason)
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn channel_exists(&self, channel_id: ChannelId) -> BoxFuture<'_, Result<bool, AppError>> {
+        Box::pin(async move {
+            match self.http.channel(tw_channel(channel_id)).await {
+                Ok(_) => Ok(true),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorType::Response { status, .. } if status.get() == 404
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(err) => Err(AppError::Discord(err.to_string())),
+            }
+        })
+    }
+
+    fn fetch_recent_messages(
+        &self,
+        channel_id: ChannelId,
+        limit: u16,
+    ) -> BoxFuture<'_, Result<Vec<ArchivedMessage>, AppError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let target_len = usize::from(limit);
+            let mut collected = Vec::with_capacity(target_len);
+            let mut before: Option<Id<MessageMarker>> = None;
+
+            while collected.len() < target_len {
+                let remaining =
+                    limit.saturating_sub(u16::try_from(collected.len()).unwrap_or(limit));
+                let batch = remaining.clamp(1, 100);
+                let page: Vec<TwMessage> = match before {
+                    Some(cursor) => self
+                        .http
+                        .channel_messages(tw_channel(channel_id))
+                        .before(cursor)
+                        .limit(batch)
+                        .await
+                        .map_err(|err| AppError::Discord(err.to_string()))?
+                        .model()
+                        .await
+                        .map_err(|err| AppError::Discord(err.to_string()))?,
+                    None => self
+                        .http
+                        .channel_messages(tw_channel(channel_id))
+                        .limit(batch)
+                        .await
+                        .map_err(|err| AppError::Discord(err.to_string()))?
+                        .model()
+                        .await
+                        .map_err(|err| AppError::Discord(err.to_string()))?,
+                };
+
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                let next_before = page.iter().map(|m| m.id).min();
+
+                for msg in page {
+                    collected.push(map_archived_message(msg)?);
+                }
+
+                if page_len < usize::from(batch) {
+                    break;
+                }
+                if next_before == before {
+                    break;
+                }
+                before = next_before;
+            }
+
+            collected.truncate(target_len);
+            collected.sort_by_key(|m| (m.created_at_epoch_ms, m.id.get()));
+            Ok(collected)
+        })
+    }
+}
+
+fn map_archived_message(msg: TwMessage) -> Result<ArchivedMessage, AppError> {
+    let id = MessageId::new(msg.id.get())?;
+    let author_id = UserId::new(msg.author.id.get())?;
+    let author_name = msg
+        .author
+        .global_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(msg.author.name);
+    let attachments = msg
+        .attachments
+        .into_iter()
+        .map(|att| ArchivedAttachment {
+            filename: att.filename,
+            url: att.url,
+            size_bytes: att.size,
+        })
+        .collect();
+
+    Ok(ArchivedMessage {
+        id,
+        author_id,
+        author_name,
+        author_is_bot: msg.author.bot,
+        content: msg.content,
+        created_at_epoch_ms: msg.timestamp.as_micros().div_euclid(1_000),
+        attachments,
+    })
 }
 
 fn build_text_v2_components(text: &str) -> Result<Vec<Component>, AppError> {
@@ -531,6 +861,198 @@ mod tests {
             )
             .await?;
 
+        Ok(())
+    }
+
+    fn sample_tw_message_json(
+        id: &str,
+        author: &serde_json::Value,
+        content: &str,
+        ts: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "channel_id": "500",
+            "author": author,
+            "content": content,
+            "timestamp": ts,
+            "tts": false,
+            "mention_everyone": false,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [],
+            "embeds": [],
+            "pinned": false,
+            "type": 0
+        })
+    }
+
+    #[tokio::test]
+    async fn card_delivery_v2_file_and_dm_roundtrip_over_rest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        let cid = ChannelId::new(500)?;
+        let uid = UserId::new(200)?;
+        let bot = serde_json::json!({ "id": "1", "username": "Nebulosa", "discriminator": "0", "bot": true });
+
+        Mock::given(method("POST"))
+            .and(path("/api/v10/users/@me/channels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "999",
+                "type": 1
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v10/channels/500/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_tw_message_json(
+                    "777",
+                    &bot,
+                    "",
+                    "2026-01-01T00:00:00.000000+00:00",
+                )),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v10/channels/999/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_tw_message_json(
+                    "778",
+                    &bot,
+                    "",
+                    "2026-01-01T00:00:00.000000+00:00",
+                )),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = TwilightRestAdapter::new(wiremock_http(&server));
+        let sent_msg = CardDeliveryPort::send_v2_file(
+            &adapter,
+            cid,
+            "Transcript #1",
+            "ticket-1.html.gz",
+            vec![1, 2, 3],
+        )
+        .await?;
+        assert_eq!(sent_msg.get(), 777);
+        CardDeliveryPort::send_dm_v2_file(
+            &adapter,
+            uid,
+            "DM Transcript #1",
+            "ticket-1.html.gz",
+            vec![4, 5, 6],
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_channel_port_lock_create_and_history_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        let gid = GuildId::new(100)?;
+        let cid = ChannelId::new(500)?;
+        let missing_cid = ChannelId::new(501)?;
+        let uid = UserId::new(200)?;
+        let staff_role = RoleId::new(301)?;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v10/channels/500"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "500", "type": 0, "guild_id": "100",
+                "permission_overwrites": [{ "id": "100", "type": 0, "allow": "0", "deny": "1024" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v10/channels/501"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "message": "Unknown Channel", "code": 10003
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v10/channels/500/permissions/100"))
+            .and(header("x-audit-log-reason", "lock%2Dcheck"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v10/guilds/100/channels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "502", "type": 0, "guild_id": "100", "name": "ticket-0001"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/v10/channels/502"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "502", "type": 0
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v10/channels/500/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": "902", "channel_id": "500", "content": "Second",
+                    "author": { "id": "200", "username": "alice", "discriminator": "0", "bot": false },
+                    "timestamp": "2026-01-01T00:00:05.000000+00:00", "tts": false,
+                    "mention_everyone": false, "mentions": [], "mention_roles": [],
+                    "attachments": [{ "id": "1", "filename": "log.txt", "size": 42, "url": "https://cdn.example.com/log.txt", "proxy_url": "https://media.example.com/log.txt" }],
+                    "embeds": [], "pinned": false, "type": 0
+                },
+                sample_tw_message_json(
+                    "901",
+                    &serde_json::json!({ "id": "200", "username": "alice", "global_name": "Alice", "discriminator": "0", "bot": false }),
+                    "First",
+                    "2026-01-01T00:00:01.000000+00:00"
+                )
+            ])))
+            .mount(&server)
+            .await;
+
+        let adapter = TwilightRestAdapter::new(wiremock_http(&server));
+        assert!(adapter.channel_exists(cid).await?);
+        assert!(!adapter.channel_exists(missing_cid).await?);
+        adapter
+            .set_channel_locked(gid, cid, false, "lock-check")
+            .await?;
+
+        let created = adapter
+            .create_ticket_channel(CreateTicketChannelParams {
+                guild_id: gid,
+                parent_category_id: None,
+                channel_name: "ticket-0001",
+                topic: Some("Support request"),
+                author_id: uid,
+                staff_role_ids: &[staff_role],
+                reason: "open-ticket",
+            })
+            .await?;
+        assert_eq!(created.get(), 502);
+        adapter.delete_channel(created, "closed").await?;
+
+        let history = adapter.fetch_recent_messages(cid, 50).await?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "First");
+        assert_eq!(history[0].author_name, "Alice");
+        assert_eq!(history[1].attachments[0].filename, "log.txt");
+
+        let put_req = server
+            .received_requests()
+            .await
+            .ok_or("missing requests")?
+            .into_iter()
+            .find(|req| {
+                req.method.as_str() == "PUT" && req.url.path().ends_with("/permissions/100")
+            })
+            .ok_or("missing PUT permissions request")?;
+        let put_json: serde_json::Value = serde_json::from_slice(&put_req.body)?;
+        assert_eq!(put_json["deny"], "1024");
         Ok(())
     }
 }
