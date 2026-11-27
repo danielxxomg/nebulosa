@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use nebulosa_app::{
-    AppError, BoxFuture, EconomyRepo, GuildConfigRepo, ModerationRepo, OutboxRepo, TicketRepo,
-    TranscriptStore,
+    AppError, AuditLogEntry, AuditLogRepo, BoxFuture, EconomyRepo, GuildConfigRepo, ModerationRepo,
+    OutboxRepo, TicketRepo, TranscriptStore,
 };
 use nebulosa_domain::{
     CategoryId, ChannelId, GuildConfig, GuildId, Infraction, InfractionId, InfractionKind,
@@ -15,7 +15,7 @@ use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, IntoParams, Row, Value, params_from_iter};
 
 use crate::dto::{
-    DeleteEntityOutboxPayload, GuildConfigJsonDto, GuildConfigOutboxPayload,
+    AuditLogPayloadDto, DeleteEntityOutboxPayload, GuildConfigJsonDto, GuildConfigOutboxPayload,
     InfractionOutboxPayload, MemberEconomyOutboxPayload, TicketCategoryOutboxPayload,
     TicketNoteOutboxPayload, TicketOutboxPayload, TranscriptMetadataOutboxPayload,
     build_ticket_category_domain, encode_custom_fields_json, i64_to_u64, infraction_kind_as_str,
@@ -1592,6 +1592,91 @@ impl TranscriptStore for DualDbAdapter {
                 self.outbox_notify.notify_one();
             }
             Ok(deleted_count)
+        })
+    }
+}
+
+impl AuditLogRepo for DualDbAdapter {
+    fn record_audit_log<'a>(
+        &'a self,
+        entry: &'a AuditLogEntry,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let now_ms = self.clock.now_epoch_ms();
+            let payload = AuditLogPayloadDto::from_domain(entry).map_err(db_err_to_app)?;
+            let payload_json = serde_json::to_string(&payload)
+                .map_err(DbError::from)
+                .map_err(db_err_to_app)?;
+            let outbox = OutboxRecord::new(
+                entry.guild_id,
+                OutboxEntity::AuditLog,
+                entry.id.to_string(),
+                OutboxOp::Upsert,
+                payload_json.clone(),
+                now_ms,
+            )?;
+
+            self.run_immediate_tx(true, move |tx| {
+                Box::pin(async move {
+                    tx.execute(
+                        "INSERT INTO audit_logs (id, guild_id, payload_json, created_at_epoch_ms, sync_seq) \
+                         VALUES (?1, ?2, ?3, ?4, 0) \
+                         ON CONFLICT (guild_id, id) DO UPDATE SET \
+                             payload_json = excluded.payload_json, \
+                             created_at_epoch_ms = excluded.created_at_epoch_ms",
+                        (
+                            payload.id,
+                            payload.guild_id,
+                            payload_json.as_str(),
+                            payload.created_at_epoch_ms,
+                        ),
+                    )
+                    .await?;
+                    let seq = insert_outbox_tx(tx, &outbox).await?;
+                    tx.execute(
+                        "UPDATE audit_logs SET sync_seq = ?1 WHERE guild_id = ?2 AND id = ?3",
+                        (u64_to_i64(seq, "sync_seq")?, payload.guild_id, payload.id),
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+        })
+    }
+
+    fn list_audit_logs(
+        &self,
+        guild_id: GuildId,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<AuditLogEntry>, AppError>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let conn = self.read_conn().map_err(db_err_to_app)?;
+            let rows = query_all_rows(
+                &conn,
+                "SELECT payload_json FROM audit_logs \
+                 WHERE guild_id = ?1 \
+                 ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
+                (guild_id.to_db_i64(), i64::from(limit)),
+            )
+            .await
+            .map_err(db_err_to_app)?;
+
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let raw = row
+                    .get::<String>(0)
+                    .map_err(DbError::from)
+                    .map_err(db_err_to_app)?;
+                let dto: AuditLogPayloadDto = serde_json::from_str(&raw)
+                    .map_err(DbError::from)
+                    .map_err(db_err_to_app)?;
+                out.push(dto.into_domain().map_err(db_err_to_app)?);
+            }
+            Ok(out)
         })
     }
 }

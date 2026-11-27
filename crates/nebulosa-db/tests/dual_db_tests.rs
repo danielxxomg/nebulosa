@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use nebulosa_app::{
-    EconomyRepo, GuildConfigRepo, ModerationRepo, OutboxRepo, StoragePort, TicketRepo,
-    TranscriptStore,
+    AuditLogEntry, AuditLogRepo, EconomyRepo, GuildConfigRepo, ModerationRepo, OutboxRepo,
+    StoragePort, TicketRepo, TranscriptStore,
 };
 use nebulosa_domain::{
     CategoryId, ChannelId, CustomFieldDef, CustomFieldStyle, GuildConfig, GuildId, Infraction,
@@ -926,5 +926,80 @@ async fn live_supabase_postgres_migrations_drain_retention_and_hydration()
     assert_eq!(reopened.next_sequence(gid).await?, 2);
 
     cleanup_live_pg_guild(&pool, gid).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_log_repo_roundtrips_with_outbox_payload_and_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDbDir::new("audit_logs");
+    let cfg = DbConfig {
+        turso_path: dir.path.join("audit.db"),
+        supabase_url: None,
+        supabase_max_connections: 3,
+    };
+    let adapter = DualDbAdapter::open(cfg).await?;
+
+    let guild_a = GuildId::new(910)?;
+    let guild_b = GuildId::new(911)?;
+    let actor = UserId::new(501)?;
+    let target_a = UserId::new(601)?;
+    let target_b = UserId::new(602)?;
+    let channel = ChannelId::new(701)?;
+
+    let e1 = AuditLogEntry {
+        id: 10,
+        guild_id: guild_a,
+        kind: "mod.warn".to_owned(),
+        actor_id: Some(actor),
+        target_user_id: Some(target_a),
+        channel_id: Some(channel),
+        summary: "Warned member for spam".to_owned(),
+        details_json: Some(r#"{"points":1}"#.to_owned()),
+        created_at_epoch_ms: 1_000,
+    };
+    let e2 = AuditLogEntry {
+        id: 11,
+        guild_id: guild_a,
+        kind: "channel.lock".to_owned(),
+        actor_id: Some(actor),
+        target_user_id: None,
+        channel_id: Some(channel),
+        summary: "Locked #general".to_owned(),
+        details_json: None,
+        created_at_epoch_ms: 2_000,
+    };
+    let e_other = AuditLogEntry {
+        id: 12,
+        guild_id: guild_b,
+        kind: "voice.move".to_owned(),
+        actor_id: None,
+        target_user_id: Some(target_b),
+        channel_id: None,
+        summary: "Moved voice channel".to_owned(),
+        details_json: None,
+        created_at_epoch_ms: 3_000,
+    };
+
+    adapter.record_audit_log(&e1).await?;
+    adapter.record_audit_log(&e2).await?;
+    adapter.record_audit_log(&e_other).await?;
+
+    let listed_a = adapter.list_audit_logs(guild_a, 10).await?;
+    assert_eq!(listed_a, vec![e2.clone(), e1.clone()]);
+    assert_eq!(adapter.list_audit_logs(guild_a, 1).await?, vec![e2]);
+    assert_eq!(adapter.list_audit_logs(guild_b, 10).await?, vec![e_other]);
+
+    let outbox = adapter.fetch_pending(20).await?;
+    let audit_rows: Vec<_> = outbox
+        .into_iter()
+        .filter(|rec| rec.entity == OutboxEntity::AuditLog)
+        .collect();
+    assert_eq!(audit_rows.len(), 3);
+    assert_eq!(audit_rows[0].op, OutboxOp::Upsert);
+    let payload: serde_json::Value = serde_json::from_str(&audit_rows[0].payload_json)?;
+    assert_eq!(payload["id"], 10);
+    assert_eq!(payload["created_at_epoch_ms"], 1_000);
+
     Ok(())
 }

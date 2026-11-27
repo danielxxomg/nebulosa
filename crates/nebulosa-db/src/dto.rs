@@ -763,6 +763,49 @@ pub(crate) struct DeleteEntityOutboxPayload {
     pub storage_key: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct AuditLogPayloadDto {
+    pub id: i64,
+    pub guild_id: i64,
+    pub kind: String,
+    pub actor_id: Option<i64>,
+    pub target_user_id: Option<i64>,
+    pub channel_id: Option<i64>,
+    pub summary: String,
+    pub details_json: Option<String>,
+    pub created_at_epoch_ms: i64,
+}
+
+impl AuditLogPayloadDto {
+    pub(crate) fn from_domain(entry: &nebulosa_app::AuditLogEntry) -> Result<Self, DbError> {
+        Ok(Self {
+            id: u64_to_i64(entry.id, "audit_log.id")?,
+            guild_id: entry.guild_id.to_db_i64(),
+            kind: entry.kind.clone(),
+            actor_id: entry.actor_id.map(UserId::to_db_i64),
+            target_user_id: entry.target_user_id.map(UserId::to_db_i64),
+            channel_id: entry.channel_id.map(ChannelId::to_db_i64),
+            summary: entry.summary.clone(),
+            details_json: entry.details_json.clone(),
+            created_at_epoch_ms: entry.created_at_epoch_ms,
+        })
+    }
+
+    pub(crate) fn into_domain(self) -> Result<nebulosa_app::AuditLogEntry, DbError> {
+        Ok(nebulosa_app::AuditLogEntry {
+            id: i64_to_u64(self.id, "audit_log.id")?,
+            guild_id: GuildId::from_db_i64(self.guild_id)?,
+            kind: self.kind,
+            actor_id: self.actor_id.map(UserId::from_db_i64).transpose()?,
+            target_user_id: self.target_user_id.map(UserId::from_db_i64).transpose()?,
+            channel_id: self.channel_id.map(ChannelId::from_db_i64).transpose()?,
+            summary: self.summary,
+            details_json: self.details_json,
+            created_at_epoch_ms: self.created_at_epoch_ms,
+        })
+    }
+}
+
 pub(crate) fn encode_custom_fields_json(fields: &[CustomFieldDef]) -> Result<String, DbError> {
     let dtos: Vec<CustomFieldDefDto> = fields.iter().map(CustomFieldDefDto::from).collect();
     Ok(serde_json::to_string(&dtos)?)
