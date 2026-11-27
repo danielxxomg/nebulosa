@@ -2580,7 +2580,9 @@ dependencies = [
  "fluent-templates",
  "moka",
  "nebulosa-domain",
+ "serde_json",
  "thiserror",
+ "tokio",
  "tracing",
  "unic-langid",
 ]

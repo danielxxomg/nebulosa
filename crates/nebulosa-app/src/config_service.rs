@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use nebulosa_domain::{ActorAuthority, DomainError, GuildConfig, GuildId, Locale, authorize_setup};
+use nebulosa_domain::{
+    ActorAuthority, DomainError, GuildConfig, GuildId, Locale, PermissionKey, authorize_permission,
+    authorize_setup,
+};
 
 use crate::{AppError, GuildConfigRepo, NebulosaCaches};
 
@@ -120,9 +123,41 @@ impl GuildConfigService {
         let mut config = self.get_or_default(guild_id).await?;
         authorize_setup(actor, config.setup_policy)?;
         mutate(&mut config)?;
+        self.commit_update(config).await
+    }
+
+    /// Atomically loads, authorizes against `key` ([`authorize_permission`]), mutates,
+    /// validates, persists, and refreshes L1 cache for `guild_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] on permission denial, domain validation failure, or
+    /// storage error.
+    pub async fn update_with_permission<F>(
+        &self,
+        actor: &ActorAuthority,
+        guild_id: GuildId,
+        key: PermissionKey,
+        mutate: F,
+    ) -> Result<GuildConfig, AppError>
+    where
+        F: FnOnce(&mut GuildConfig) -> Result<(), DomainError>,
+    {
+        let mut config = self.get_or_default(guild_id).await?;
+        authorize_permission(
+            actor,
+            key,
+            config.moderator_role_id,
+            &config.permission_roles,
+        )?;
+        mutate(&mut config)?;
+        self.commit_update(config).await
+    }
+
+    async fn commit_update(&self, config: GuildConfig) -> Result<GuildConfig, AppError> {
         config.validate()?;
         self.repo.upsert_guild_config(&config).await?;
-        self.caches.invalidate_guild_config(guild_id).await;
+        self.caches.invalidate_guild_config(config.guild_id).await;
         self.caches.insert_guild_config(config.clone()).await;
         Ok(config)
     }
