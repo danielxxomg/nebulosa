@@ -3,19 +3,24 @@
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Read;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Args;
 use nebulosa_app::Translator;
-use nebulosa_db::build_pg_connect_options;
+use nebulosa_db::{DbConfig, DualDbAdapter, build_pg_connect_options, probe_supabase_connection};
+use nebulosa_discord::probe_bot_user;
 use nebulosa_domain::Locale;
 
 use crate::commands::setup::supabase_port_guidance;
 use crate::config::{LoadedRuntimeConfig, is_placeholder_secret, mask_database_url};
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Required font asset paths relative to `NEBULOSA_ASSETS_DIR`.
 pub const REQUIRED_FONT_ASSETS: [&str; 6] = [
@@ -47,6 +52,9 @@ pub struct DoctorArgs {
     /// Treat warnings (such as missing live Discord token or :5432 pooler port) as failures.
     #[arg(long)]
     pub strict: bool,
+    /// Run bounded live connectivity probes (Turso DB, Supabase Postgres SELECT 1, Discord REST).
+    #[arg(long)]
+    pub live: bool,
 }
 
 /// Severity status of a single diagnostic check.
@@ -474,9 +482,261 @@ fn check_fluent_parity() -> DiagnosticItem {
     }
 }
 
+type ProbeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Injectable live connectivity probes for `nebulosa doctor --live`.
+pub trait LiveConnectivityProbes: Send + Sync {
+    /// Verifies live Turso engine access and `schema_migrations` query without destructive writes.
+    fn probe_turso<'a>(&'a self, db_path: &'a Path) -> ProbeFuture<'a, String>;
+
+    /// Verifies live Supabase Postgres connectivity (`SELECT 1`).
+    fn probe_supabase<'a>(&'a self, database_url: &'a str) -> ProbeFuture<'a, String>;
+
+    /// Verifies live Discord REST credentials (`GET /users/@me`) returning `(bot_id, username)`.
+    fn probe_discord<'a>(&'a self, token: &'a str) -> ProbeFuture<'a, (u64, String)>;
+}
+
+/// Default live probe implementation backed by `nebulosa-db` and `nebulosa-discord`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultLiveProbes;
+
+impl LiveConnectivityProbes for DefaultLiveProbes {
+    fn probe_turso<'a>(&'a self, db_path: &'a Path) -> ProbeFuture<'a, String> {
+        Box::pin(async move {
+            if db_path.as_os_str().is_empty() {
+                return Err("TURSO_DB_PATH is empty".to_owned());
+            }
+
+            if db_path == Path::new(":memory:") || db_path.exists() {
+                let fut = async {
+                    let adapter = DualDbAdapter::open(DbConfig {
+                        turso_path: db_path.to_path_buf(),
+                        supabase_url: None,
+                        supabase_max_connections: 1,
+                    })
+                    .await
+                    .map_err(|err| err.to_string())?;
+                    let migrations = adapter
+                        .applied_turso_migrations()
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    Ok::<_, String>(format!(
+                        "opened '{}' and verified {} schema migration(s)",
+                        db_path.display(),
+                        migrations.len()
+                    ))
+                };
+                tokio::time::timeout(LIVE_PROBE_TIMEOUT, fut)
+                    .await
+                    .map_err(|_| "Turso live probe timed out after 5s".to_owned())?
+            } else {
+                // Skip creating a new disk file so cold-start Supabase hydration remains intact.
+                let fut = async {
+                    let adapter = DualDbAdapter::open_in_memory()
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    let migrations = adapter
+                        .applied_turso_migrations()
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    Ok::<_, String>(format!(
+                        "Turso engine verified in-memory ({} migration(s)); '{}' not created yet (cold-start hydration preserved)",
+                        migrations.len(),
+                        db_path.display()
+                    ))
+                };
+                tokio::time::timeout(LIVE_PROBE_TIMEOUT, fut)
+                    .await
+                    .map_err(|_| "Turso live probe timed out after 5s".to_owned())?
+            }
+        })
+    }
+
+    fn probe_supabase<'a>(&'a self, database_url: &'a str) -> ProbeFuture<'a, String> {
+        Box::pin(async move {
+            tokio::time::timeout(LIVE_PROBE_TIMEOUT, probe_supabase_connection(database_url))
+                .await
+                .map_err(|_| "Supabase Postgres probe timed out after 5s".to_owned())?
+                .map_err(|err| err.to_string())?;
+            Ok("SELECT 1 succeeded (statement_cache_capacity=0)".to_owned())
+        })
+    }
+
+    fn probe_discord<'a>(&'a self, token: &'a str) -> ProbeFuture<'a, (u64, String)> {
+        Box::pin(async move {
+            tokio::time::timeout(LIVE_PROBE_TIMEOUT, probe_bot_user(token))
+                .await
+                .map_err(|_| "Discord REST /users/@me probe timed out after 5s".to_owned())?
+                .map_err(|err| err.to_string())
+        })
+    }
+}
+
+/// Runs all offline diagnostics plus bounded live connectivity probes (`--live`).
+pub async fn run_diagnostics_live(cfg: &LoadedRuntimeConfig) -> DiagnosticReport {
+    run_diagnostics_live_with_probes(cfg, &FilesystemTursoProbe, &DefaultLiveProbes).await
+}
+
+/// Runs offline diagnostics plus injectable [`LiveConnectivityProbes`].
+pub async fn run_diagnostics_live_with_probes(
+    cfg: &LoadedRuntimeConfig,
+    turso_probe: &dyn TursoLocalProbe,
+    live_probes: &dyn LiveConnectivityProbes,
+) -> DiagnosticReport {
+    let mut report = run_diagnostics_with_probe(cfg, turso_probe);
+    report.items.push(check_live_turso(cfg, live_probes).await);
+    report
+        .items
+        .push(check_live_supabase(cfg, live_probes).await);
+    report
+        .items
+        .push(check_live_discord(cfg, live_probes).await);
+    report
+}
+
+async fn check_live_turso(
+    cfg: &LoadedRuntimeConfig,
+    live_probes: &dyn LiveConnectivityProbes,
+) -> DiagnosticItem {
+    match live_probes.probe_turso(&cfg.turso_db_path).await {
+        Ok(msg) => DiagnosticItem {
+            check: "Live Turso Probe",
+            status: CheckStatus::Ok,
+            message: msg,
+            hint: None,
+        },
+        Err(err) => DiagnosticItem {
+            check: "Live Turso Probe",
+            status: CheckStatus::Fail,
+            message: err,
+            hint: Some(
+                "Verify TURSO_DB_PATH integrity, permissions, and free disk space.".to_owned(),
+            ),
+        },
+    }
+}
+
+async fn check_live_supabase(
+    cfg: &LoadedRuntimeConfig,
+    live_probes: &dyn LiveConnectivityProbes,
+) -> DiagnosticItem {
+    let Some(ref raw_url) = cfg.supabase_database_url else {
+        return DiagnosticItem {
+            check: "Live Supabase Probe",
+            status: CheckStatus::Warn,
+            message: "skipped (SUPABASE_DATABASE_URL not configured; local Turso-only mode)"
+                .to_owned(),
+            hint: Some(
+                "Set SUPABASE_DATABASE_URL (Supavisor :6543) to verify cloud Postgres connectivity."
+                    .to_owned(),
+            ),
+        };
+    };
+
+    if is_placeholder_secret(raw_url.expose()) {
+        return DiagnosticItem {
+            check: "Live Supabase Probe",
+            status: CheckStatus::Warn,
+            message: "skipped (SUPABASE_DATABASE_URL is placeholder/empty)".to_owned(),
+            hint: Some(
+                "Provide a real Supavisor :6543 Postgres URI before running `--live`.".to_owned(),
+            ),
+        };
+    }
+
+    let masked_url = mask_database_url(raw_url.expose());
+    match live_probes.probe_supabase(raw_url.expose()).await {
+        Ok(detail) => DiagnosticItem {
+            check: "Live Supabase Probe",
+            status: CheckStatus::Ok,
+            message: format!("{detail} ({masked_url})"),
+            hint: None,
+        },
+        Err(err) => DiagnosticItem {
+            check: "Live Supabase Probe",
+            status: CheckStatus::Fail,
+            message: format!(
+                "connection failed ({masked_url}): {}",
+                redact_database_secret(&err, raw_url.expose())
+            ),
+            hint: Some(
+                "Check Supabase credentials, Supavisor :6543, ?sslmode=require, and outbound TCP access."
+                    .to_owned(),
+            ),
+        },
+    }
+}
+
+async fn check_live_discord(
+    cfg: &LoadedRuntimeConfig,
+    live_probes: &dyn LiveConnectivityProbes,
+) -> DiagnosticItem {
+    let Some(ref token) = cfg.discord_token else {
+        return DiagnosticItem {
+            check: "Live Discord REST",
+            status: CheckStatus::Warn,
+            message: "skipped (DISCORD_TOKEN not configured)".to_owned(),
+            hint: Some("Set DISCORD_TOKEN to verify Discord REST `/users/@me`.".to_owned()),
+        };
+    };
+
+    if is_placeholder_secret(token.expose()) {
+        return DiagnosticItem {
+            check: "Live Discord REST",
+            status: CheckStatus::Warn,
+            message: "skipped (DISCORD_TOKEN is placeholder/empty)".to_owned(),
+            hint: Some("Replace placeholder DISCORD_TOKEN before running `--live`.".to_owned()),
+        };
+    }
+
+    let masked_tok = token.masked_preview();
+    match live_probes.probe_discord(token.expose()).await {
+        Ok((bot_id, username)) => DiagnosticItem {
+            check: "Live Discord REST",
+            status: CheckStatus::Ok,
+            message: format!("authenticated as @{username} (id={bot_id}, token={masked_tok})"),
+            hint: None,
+        },
+        Err(err) => DiagnosticItem {
+            check: "Live Discord REST",
+            status: CheckStatus::Fail,
+            message: format!(
+                "GET /users/@me failed (token={masked_tok}): {}",
+                redact_token_secret(&err, token.expose())
+            ),
+            hint: Some(
+                "Verify DISCORD_TOKEN in Discord Developer Portal -> Bot -> Reset Token."
+                    .to_owned(),
+            ),
+        },
+    }
+}
+
+fn redact_token_secret(raw: &str, token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        raw.to_owned()
+    } else {
+        raw.replace(trimmed, "[REDACTED]")
+    }
+}
+
+fn redact_database_secret(raw: &str, database_url: &str) -> String {
+    let mut sanitized = raw.replace(database_url, "[REDACTED_URL]");
+    if let Some((_, rest)) = database_url.trim().split_once("://") {
+        let authority = rest.find('/').map_or(rest, |idx| &rest[..idx]);
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && let Some((_, password)) = userinfo.split_once(':')
+            && !password.is_empty()
+        {
+            sanitized = sanitized.replace(password, "***");
+        }
+    }
+    sanitized
+}
+
 /// Executes `nebulosa doctor` and returns an appropriate [`ExitCode`].
-#[must_use]
-pub fn execute(args: DoctorArgs) -> ExitCode {
+pub async fn execute(args: DoctorArgs) -> ExitCode {
     let cfg = match LoadedRuntimeConfig::load_from_process() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -484,7 +744,11 @@ pub fn execute(args: DoctorArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let report = run_diagnostics(&cfg);
+    let report = if args.live {
+        run_diagnostics_live(&cfg).await
+    } else {
+        run_diagnostics(&cfg)
+    };
     println!("{}", report.format_summary());
     if report.has_failures(args.strict) {
         ExitCode::FAILURE
@@ -550,6 +814,144 @@ mod tests {
         let good_report = run_diagnostics(&good_cfg);
         assert!(!good_report.has_failures(false));
         assert!(!good_report.has_failures(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    struct MockLiveProbes {
+        supabase_result: Result<String, String>,
+        discord_result: Result<(u64, String), String>,
+    }
+
+    impl LiveConnectivityProbes for MockLiveProbes {
+        fn probe_turso<'a>(&'a self, db_path: &'a Path) -> ProbeFuture<'a, String> {
+            DefaultLiveProbes.probe_turso(db_path)
+        }
+
+        fn probe_supabase<'a>(&'a self, _database_url: &'a str) -> ProbeFuture<'a, String> {
+            let res = self.supabase_result.clone();
+            Box::pin(async move { res })
+        }
+
+        fn probe_discord<'a>(&'a self, _token: &'a str) -> ProbeFuture<'a, (u64, String)> {
+            let res = self.discord_result.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_live_runs_real_turso_and_mocked_supabase_discord_with_masked_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("nebulosa_doctor_live_test_{nanos}"));
+        std::fs::create_dir_all(&dir)?;
+
+        let db_path = dir.join("live_existing.db");
+        let _adapter = DualDbAdapter::open(DbConfig {
+            turso_path: db_path.clone(),
+            supabase_url: None,
+            supabase_max_connections: 1,
+        })
+        .await?;
+
+        let cfg = LoadedRuntimeConfig {
+            env_path: dir.join(".env"),
+            env_file_exists: false,
+            config_path: dir.join("nebulosa.toml"),
+            toml_file_exists: false,
+            discord_token: Some(SecretString::new("real-discord-token-9999".to_owned())),
+            discord_application_id: Some("123456789012345678".to_owned()),
+            dev_guild_id: None,
+            turso_db_path: db_path,
+            supabase_database_url: Some(SecretString::new(
+                "postgresql://postgres:supersecretpgpw@aws-0-us.pooler.supabase.com:6543/postgres"
+                    .to_owned(),
+            )),
+            assets_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Nebulosa-Assets"),
+            rust_log: "info".to_owned(),
+            is_pterodactyl: false,
+            toml: AppTomlConfig::default(),
+        };
+
+        let ok_probes = MockLiveProbes {
+            supabase_result: Ok("SELECT 1 succeeded (statement_cache_capacity=0)".to_owned()),
+            discord_result: Ok((42_000_000_000, "NebulosaBot".to_owned())),
+        };
+        let ok_report =
+            run_diagnostics_live_with_probes(&cfg, &FilesystemTursoProbe, &ok_probes).await;
+        assert!(!ok_report.has_failures(false));
+        assert!(!ok_report.has_failures(true));
+        let ok_rendered = ok_report.format_summary();
+        assert!(ok_rendered.contains("Live Turso Probe"));
+        assert!(ok_rendered.contains("verified 1 schema migration(s)"));
+        assert!(ok_rendered.contains("Live Supabase Probe"));
+        assert!(ok_rendered.contains("Live Discord REST"));
+        assert!(ok_rendered.contains("@NebulosaBot (id=42000000000"));
+        assert!(!ok_rendered.contains("supersecretpgpw"));
+        assert!(!ok_rendered.contains("real-discord-token-9999"));
+
+        let fail_probes = MockLiveProbes {
+            supabase_result: Err("auth failed for password supersecretpgpw".to_owned()),
+            discord_result: Err("rejected token real-discord-token-9999".to_owned()),
+        };
+        let fail_report =
+            run_diagnostics_live_with_probes(&cfg, &FilesystemTursoProbe, &fail_probes).await;
+        assert!(fail_report.has_failures(false));
+        let fail_rendered = fail_report.format_summary();
+        assert!(!fail_rendered.contains("supersecretpgpw"));
+        assert!(!fail_rendered.contains("real-discord-token-9999"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doctor_live_preserves_hydration_when_db_missing_and_masks_unreachable_postgres()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("nebulosa_doctor_live_real_{nanos}"));
+        std::fs::create_dir_all(&dir)?;
+
+        let uncreated_db = dir.join("not_yet_hydrated.db");
+        let cfg_missing_creds = LoadedRuntimeConfig {
+            env_path: dir.join(".env"),
+            env_file_exists: false,
+            config_path: dir.join("nebulosa.toml"),
+            toml_file_exists: false,
+            discord_token: Some(SecretString::new("replace-with-bot-token".to_owned())),
+            discord_application_id: Some("123456789012345678".to_owned()),
+            dev_guild_id: None,
+            turso_db_path: uncreated_db.clone(),
+            supabase_database_url: None,
+            assets_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Nebulosa-Assets"),
+            rust_log: "info".to_owned(),
+            is_pterodactyl: false,
+            toml: AppTomlConfig::default(),
+        };
+
+        let warn_report = run_diagnostics_live(&cfg_missing_creds).await;
+        assert!(!warn_report.has_failures(false));
+        assert!(warn_report.has_failures(true));
+        assert!(
+            !uncreated_db.exists(),
+            "doctor --live must not create a new disk DB before cold-start hydration"
+        );
+
+        let cfg_unreachable_pg = LoadedRuntimeConfig {
+            supabase_database_url: Some(SecretString::new(
+                "postgresql://postgres:secretpw_hidden@127.0.0.1:1/postgres".to_owned(),
+            )),
+            ..cfg_missing_creds
+        };
+        let pg_fail_report = run_diagnostics_live(&cfg_unreachable_pg).await;
+        assert!(pg_fail_report.has_failures(false));
+        let rendered = pg_fail_report.format_summary();
+        assert!(!rendered.contains("secretpw_hidden"));
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

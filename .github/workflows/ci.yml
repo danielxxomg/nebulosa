@@ -22,6 +22,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install native build dependencies (libwebp-sys)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev pkg-config
+
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           components: rustfmt, clippy
@@ -36,6 +41,9 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Audit uncovered glyphs across locales and cards
+        run: cargo test -p nebulosa-render --test render_cards audits_uncovered_characters
 
       - name: Build release binary
         run: cargo build --release --locked --bin nebulosa

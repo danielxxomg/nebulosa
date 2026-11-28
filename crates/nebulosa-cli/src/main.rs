@@ -47,7 +47,7 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Doctor(args) => commands::doctor::execute(args),
+        Command::Doctor(args) => commands::doctor::execute(args).await,
         Command::Run(args) => commands::run::execute(args).await,
     }
 }
@@ -72,7 +72,28 @@ mod tests {
         let strict_doc = Cli::try_parse_from(["nebulosa", "doctor", "--strict"])?;
         assert!(matches!(
             strict_doc.command,
-            Command::Doctor(DoctorArgs { strict: true })
+            Command::Doctor(DoctorArgs {
+                strict: true,
+                live: false
+            })
+        ));
+
+        let live_doc = Cli::try_parse_from(["nebulosa", "doctor", "--live"])?;
+        assert!(matches!(
+            live_doc.command,
+            Command::Doctor(DoctorArgs {
+                strict: false,
+                live: true
+            })
+        ));
+
+        let strict_live_doc = Cli::try_parse_from(["nebulosa", "doctor", "--strict", "--live"])?;
+        assert!(matches!(
+            strict_live_doc.command,
+            Command::Doctor(DoctorArgs {
+                strict: true,
+                live: true
+            })
         ));
 
         let example = include_str!("../../../nebulosa.example.toml");

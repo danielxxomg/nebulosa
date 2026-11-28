@@ -25,6 +25,7 @@ pub use migrations::{POSTGRES_MIGRATION_0001, TURSO_MIGRATION_0001};
 pub const MAX_SUPABASE_CONNECTIONS: u32 = 5;
 
 const LOCAL_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Persistence adapter errors.
 #[derive(Debug, Error)]
@@ -446,5 +447,71 @@ impl DualDbAdapter {
 impl StoragePort for DualDbAdapter {
     fn backend_name(&self) -> &'static str {
         "turso-local+supabase-outbox"
+    }
+}
+
+/// Runs a bounded (`<= 5s`) live `SELECT 1` connectivity probe against Supabase Postgres
+/// using Supavisor-safe options (`statement_cache_capacity(0)`, `max_connections = 1`).
+///
+/// # Errors
+///
+/// Returns [`DbError`] when URI parsing fails, the probe times out, or Postgres rejects the query.
+/// Returned error messages mask the URI and embedded password.
+pub async fn probe_supabase_connection(database_url: &str) -> Result<(), DbError> {
+    let pool = build_pg_pool_lazy(database_url, 1)
+        .map_err(|err| DbError::InvalidConfig(sanitize_pg_error(&err.to_string(), database_url)))?;
+    let query_fut = sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool);
+    let outcome = tokio::time::timeout(LIVE_PROBE_TIMEOUT, query_fut).await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), pool.close()).await;
+    match outcome {
+        Ok(Ok(1)) => Ok(()),
+        Ok(Ok(other)) => Err(DbError::InvalidData(format!(
+            "unexpected SELECT 1 result from Postgres: {other}"
+        ))),
+        Ok(Err(err)) => Err(DbError::InvalidData(sanitize_pg_error(
+            &err.to_string(),
+            database_url,
+        ))),
+        Err(_) => Err(DbError::InvalidData(
+            "Supabase Postgres probe timed out after 5s".to_owned(),
+        )),
+    }
+}
+
+fn sanitize_pg_error(raw_err: &str, database_url: &str) -> String {
+    let mut sanitized = raw_err.replace(database_url, "[REDACTED_URL]");
+    if let Some((_, rest)) = database_url.trim().split_once("://") {
+        let authority = rest.find('/').map_or(rest, |idx| &rest[..idx]);
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && let Some((_, password)) = userinfo.split_once(':')
+            && !password.is_empty()
+        {
+            sanitized = sanitized.replace(password, "***");
+        }
+    }
+    sanitized
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_supabase_connection_masks_password_on_error() {
+        let bad_url = "postgresql://postgres:super_secret_pg_pw_999@127.0.0.1:1/postgres";
+        let err = probe_supabase_connection(bad_url)
+            .await
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        assert!(!err.is_empty());
+        assert!(!err.contains("super_secret_pg_pw_999"));
+
+        let invalid_url = "not-a-valid-postgres-url:super_secret_pg_pw_999";
+        let parse_err = probe_supabase_connection(invalid_url)
+            .await
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        assert!(!parse_err.is_empty());
+        assert!(!parse_err.contains("super_secret_pg_pw_999"));
     }
 }
