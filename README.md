@@ -65,11 +65,13 @@ flowchart TB
 | Crate | Responsibility | Key Dependencies |
 |---|---|---|
 | [`crates/nebulosa-domain`](crates/nebulosa-domain) | Pure entities, snowflake IDs, RBAC permission matrix, validation rules | `serde`, `thiserror` |
-| [`crates/nebulosa-app`](crates/nebulosa-app) | Use-case services (`greetings`, `moderation`, `tickets`, `economy_fun`, `audit`, `help`), L1 `moka` cache, `Translator`, driven port traits | `moka`, `fluent`, `fluent-bundle`, `flate2` |
+| [`crates/nebulosa-app`](crates/nebulosa-app) | Use-case services (`config_service`, `greetings`, `moderation`, `tickets`, `economy_fun`, `audit`, `help`), L1 `moka` cache, `Translator`, driven port traits | `moka`, `fluent`, `fluent-bundle`, `flate2` |
 | [`crates/nebulosa-db`](crates/nebulosa-db) | Turso local DB (`default-features = false`), atomic `sync_outbox`, idempotent Supabase Postgres drain worker, cold-start hydration, retention cleanup | `turso`, `sqlx` |
 | [`crates/nebulosa-render`](crates/nebulosa-render) | Takumi SVG/HTML-to-WebP/PNG card renderer, `Semaphore` worker pool, disk font loader, uncovered glyph verification | `takumi`, `tokio` |
 | [`crates/nebulosa-discord`](crates/nebulosa-discord) | Multi-shard Gateway loop (`EventTypeFlags` pre-filtering), bounded `DefaultInMemoryCache`, Components V2 interaction & modal routing, REST adapters | `twilight-*`, `twilight-interactions` |
-| [`crates/nebulosa-cli`](crates/nebulosa-cli) | `nebulosa` binary (`setup`, `doctor`, `run`), config loader, Pterodactyl startup preflight | `clap`, `inquire`, `toml`, `tracing-subscriber` |
+| [`crates/nebulosa-cli`](crates/nebulosa-cli) | `nebulosa` binary (`setup`, `doctor --live`, `run`), config loader, Pterodactyl startup preflight | `clap`, `inquire`, `toml`, `tracing-subscriber` |
+
+> Exported Archify visual SVGs: [Architecture](docs/diagrams/nebulosa-architecture.svg) · [Dual-DB Dataflow](docs/diagrams/nebulosa-dual-db.svg) · [Schema ERD](docs/diagrams/nebulosa-erd.svg)
 
 ---
 
@@ -182,12 +184,13 @@ erDiagram
 | Command | Highlights |
 |---|---|
 | `/setup` | Interactive Components V2 control center for server locale (`es`, `en`, `ja`, `zh-CN`), admin setup policy, roles, channels, and bot permission preflight |
+| `/config` | Granular guild settings (`view`, `thresholds`, `permissions`, `xp`, `retention`) for auto-escalation, RBAC role overrides, level roles, and ticket/daily settings |
 | `/doctor` | Live server & runtime diagnostics checking Turso, Supabase mirror status, renderer status, guild modules, and required Discord permissions |
 | `/info` | Cosmic server, member, and Nebulosa bot telemetry cards |
 | `/help` | Case-insensitive multilingual autocomplete (`es`, `en`, `ja`, `zh-CN`) across all modules |
 | `/greeting` | `config` and `preview` (`dry_run` WYSIWYG) for welcome/goodbye animated WebP cards with raid-safe bounded queue & V2 text fallback |
 | `/mod` | `warn`, `unwarn`, `mute`, `unmute`, `kick`, `ban`, `tempban`, `unban`, `lock`, `unlock`, and `logs` with configurable auto-escalation thresholds, bot guards, and background expiry reaper |
-| `/ticket` | Category `panel`, 3-custom-field modal intake, `open`, `subticket` (max depth 2), `claim`/`unclaim`/`transfer`, `note`, `/ticket timer`, 36h warning + 48h auto-close, orphan reconciliation, and gzipped self-contained HTML transcripts |
+| `/ticket` | Category `panel`, 3-custom-field modal intake, `open`, `subticket` (max depth 2), `category-edit`, `claim`/`unclaim`/`transfer`, `note`, `/ticket timer`, 36h warning + 48h auto-close, orphan reconciliation, and gzipped self-contained HTML transcripts |
 | `/economy` | `daily` (48h rolling grace window), `coins`, Moka-cached paginated `leaderboard`, and animated `/economy rank` cards + passive anti-spam XP role sync |
 | `/fun` | `dice`, `8ball`, and `/fun banana` featuring custom SVG/WebP cosmic variants (`banana_01`–`banana_05`) plus the isolated 1% legendary `dorada.webp` pool |
 
@@ -210,8 +213,8 @@ cp nebulosa.example.toml nebulosa.toml
 # Guided setup wizard (or edit .env directly)
 cargo run --bin nebulosa -- setup
 
-# Verify config, database, fonts, and locale parity
-cargo run --bin nebulosa -- doctor --strict
+# Verify config, database, fonts, and locale parity (add --live to probe Supabase & Discord REST)
+cargo run --bin nebulosa -- doctor --strict --live
 
 # Launch Nebulosa
 cargo run --bin nebulosa -- run
@@ -219,7 +222,7 @@ cargo run --bin nebulosa -- run
 
 ### 2. Docker / Pterodactyl Container
 
-Build and run with the included [`Dockerfile`](Dockerfile) configured for `/home/container` persistent storage:
+See the full **[Pterodactyl Rust Egg & Docker Deployment Guide](docs/PTERODACTYL.md)**, or build and run locally with the included [`Dockerfile`](Dockerfile) configured for `/home/container` persistent storage:
 
 ```bash
 docker build -t nebulosa-bot:latest .
