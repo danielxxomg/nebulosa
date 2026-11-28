@@ -21,8 +21,9 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ApplicationMarker, GuildMarker};
 
 use crate::audit_pipeline::{
-    BanAuditEvent, ChannelAuditEvent, RoleAuditEvent, VoiceStateTracker, handle_ban_audit_event,
-    handle_channel_audit_event, handle_role_audit_event, handle_voice_state_update,
+    BanAuditEvent, ChannelAuditEvent, MessageAuditEvent, RoleAuditEvent, VoiceStateTracker,
+    handle_ban_audit_event, handle_channel_audit_event, handle_message_audit_event,
+    handle_role_audit_event, handle_voice_state_update,
 };
 use crate::commands::greeting::{
     MemberGreetingEvent, build_greeting_service, dispatch_member_greeting,
@@ -65,6 +66,9 @@ pub const fn wanted_event_flags() -> EventTypeFlags {
         .union(EventTypeFlags::MEMBER_CHUNK)
         .union(EventTypeFlags::INTERACTION_CREATE)
         .union(EventTypeFlags::MESSAGE_CREATE)
+        .union(EventTypeFlags::MESSAGE_UPDATE)
+        .union(EventTypeFlags::MESSAGE_DELETE)
+        .union(EventTypeFlags::MESSAGE_DELETE_BULK)
         .union(EventTypeFlags::VOICE_STATE_UPDATE)
         .union(EventTypeFlags::USER_UPDATE)
 }
@@ -517,6 +521,21 @@ fn spawn_audit_gateway_event(event: Event, bot: &DiscordBot) {
                 let _ = handle_ban_audit_event(BanAuditEvent::Remove(&ev), &deps).await;
             });
         }
+        Event::MessageUpdate(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_message_audit_event(MessageAuditEvent::Update(&ev), &deps).await;
+            });
+        }
+        Event::MessageDelete(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_message_audit_event(MessageAuditEvent::Delete(&ev), &deps).await;
+            });
+        }
+        Event::MessageDeleteBulk(ev) => {
+            tokio::spawn(async move {
+                let _ = handle_message_audit_event(MessageAuditEvent::DeleteBulk(&ev), &deps).await;
+            });
+        }
         _ => {}
     }
 }
@@ -545,6 +564,9 @@ mod tests {
         assert!(flags.contains(EventTypeFlags::GUILD_CREATE));
         assert!(flags.contains(EventTypeFlags::BAN_ADD));
         assert!(flags.contains(EventTypeFlags::MEMBER_ADD));
+        assert!(flags.contains(EventTypeFlags::MESSAGE_UPDATE));
+        assert!(flags.contains(EventTypeFlags::MESSAGE_DELETE));
+        assert!(flags.contains(EventTypeFlags::MESSAGE_DELETE_BULK));
         assert!(!flags.contains(EventTypeFlags::TYPING_START));
         assert!(!flags.contains(EventTypeFlags::PRESENCE_UPDATE));
 
@@ -573,7 +595,7 @@ mod tests {
             .ratelimiter(None)
             .build();
         let commands = registered_commands();
-        assert_eq!(commands.len(), 9);
+        assert_eq!(commands.len(), 10);
 
         sync_command_tree(&http, Id::new(111), Some(Id::new(222)), &commands).await?;
         sync_command_tree(&http, Id::new(111), None, &commands).await?;

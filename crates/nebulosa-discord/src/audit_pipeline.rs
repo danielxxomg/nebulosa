@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use nebulosa_app::DiscordGatewayPort;
 use nebulosa_app::audit::{AuditEventInput, AuditRecordOutcome, AuditService};
-use nebulosa_domain::{ChannelId, GuildId, RoleId, UserId};
+use nebulosa_domain::{ChannelId, GuildId, MessageId, RoleId, UserId};
 use tokio::sync::RwLock;
 use twilight_model::gateway::payload::incoming::{
-    BanAdd, BanRemove, ChannelCreate, ChannelDelete, ChannelUpdate, RoleCreate, RoleDelete,
-    RoleUpdate, VoiceStateUpdate,
+    BanAdd, BanRemove, ChannelCreate, ChannelDelete, ChannelUpdate, MessageDelete,
+    MessageDeleteBulk, MessageUpdate, RoleCreate, RoleDelete, RoleUpdate, VoiceStateUpdate,
 };
 
 use crate::{BotDependencies, DiscordError};
@@ -131,6 +131,20 @@ pub enum BanAuditEvent<'a> {
     Add(&'a BanAdd),
     /// `GUILD_BAN_REMOVE` payload.
     Remove(&'a BanRemove),
+}
+
+/// Gateway message lifecycle event variants routed to [`handle_message_audit_event`].
+///
+/// Only message metadata (message IDs, channel ID, guild ID, and optional author ID) is
+/// inspected so `Intents::MESSAGE_CONTENT` and in-memory message caching remain unnecessary.
+#[derive(Debug, Clone, Copy)]
+pub enum MessageAuditEvent<'a> {
+    /// `MESSAGE_UPDATE` payload.
+    Update(&'a MessageUpdate),
+    /// `MESSAGE_DELETE` payload.
+    Delete(&'a MessageDelete),
+    /// `MESSAGE_DELETE_BULK` payload.
+    DeleteBulk(&'a MessageDeleteBulk),
 }
 
 /// Constructs an [`AuditService`] from [`BotDependencies`] if `audit_repo` is configured.
@@ -396,6 +410,111 @@ pub async fn handle_ban_audit_event(
             target_user_id: Some(user_id),
             channel_id: None,
             summary: format!("User <@{}> (`{}`) {verb} server.", user_id.get(), user.name),
+            details_json: Some(details_json),
+        })
+        .await?;
+
+    Ok(Some(outcome))
+}
+
+/// Records metadata-only `message.update`, `message.delete`, or `message.delete_bulk`
+/// audit events via [`AuditService`] without accessing message body contents or requiring
+/// `Intents::MESSAGE_CONTENT`.
+///
+/// Direct messages (`guild_id == None`) and bot-authored `MESSAGE_UPDATE` events
+/// (`author.bot == true`) are ignored cleanly (`Ok(None)`).
+///
+/// # Errors
+///
+/// Returns [`DiscordError`] on invalid snowflake IDs or local audit persistence failures.
+pub async fn handle_message_audit_event(
+    event: MessageAuditEvent<'_>,
+    deps: &BotDependencies,
+) -> Result<Option<AuditRecordOutcome>, DiscordError> {
+    let (guild_id, kind, actor_id, channel_id, summary, details_json) = match event {
+        MessageAuditEvent::Update(msg) => {
+            let Some(tw_guild_id) = msg.guild_id else {
+                return Ok(None);
+            };
+            if msg.author.bot {
+                return Ok(None);
+            }
+            let gid = GuildId::new(tw_guild_id.get())?;
+            let cid = ChannelId::new(msg.channel_id.get())?;
+            let mid = MessageId::new(msg.id.get())?;
+            let aid = UserId::new(msg.author.id.get())?;
+            (
+                gid,
+                "message.update",
+                Some(aid),
+                cid,
+                format!(
+                    "Message `{}` edited in <#{}> by <@{}>.",
+                    mid.get(),
+                    cid.get(),
+                    aid.get()
+                ),
+                format!(
+                    "{{\"message_id\":{},\"channel_id\":{},\"author_id\":{}}}",
+                    mid.get(),
+                    cid.get(),
+                    aid.get()
+                ),
+            )
+        }
+        MessageAuditEvent::Delete(ev) => {
+            let Some(tw_guild_id) = ev.guild_id else {
+                return Ok(None);
+            };
+            let gid = GuildId::new(tw_guild_id.get())?;
+            let cid = ChannelId::new(ev.channel_id.get())?;
+            let mid = MessageId::new(ev.id.get())?;
+            (
+                gid,
+                "message.delete",
+                None,
+                cid,
+                format!("Message `{}` deleted in <#{}>.", mid.get(), cid.get()),
+                format!(
+                    "{{\"message_id\":{},\"channel_id\":{}}}",
+                    mid.get(),
+                    cid.get()
+                ),
+            )
+        }
+        MessageAuditEvent::DeleteBulk(ev) => {
+            let Some(tw_guild_id) = ev.guild_id else {
+                return Ok(None);
+            };
+            let gid = GuildId::new(tw_guild_id.get())?;
+            let cid = ChannelId::new(ev.channel_id.get())?;
+            for id in &ev.ids {
+                let _ = MessageId::new(id.get())?;
+            }
+            let count = ev.ids.len();
+            (
+                gid,
+                "message.delete_bulk",
+                None,
+                cid,
+                format!("Bulk deleted {count} message(s) in <#{}>.", cid.get()),
+                format!("{{\"message_count\":{count},\"channel_id\":{}}}", cid.get()),
+            )
+        }
+    };
+
+    let Some(service) = build_audit_service(deps) else {
+        return Ok(None);
+    };
+
+    let outcome = service
+        .record_event(AuditEventInput {
+            guild_id,
+            kind: kind.to_owned(),
+            actor_id,
+            target_user_id: None,
+            channel_id: Some(channel_id),
+            summary,
             details_json: Some(details_json),
         })
         .await?;

@@ -19,9 +19,10 @@ use nebulosa_app::{
     Translator,
 };
 use nebulosa_discord::audit_pipeline::{
-    BanAuditEvent, ChannelAuditEvent, RoleAuditEvent, VoiceStateTracker, VoiceTransition,
-    handle_ban_audit_event, handle_channel_audit_event, handle_role_audit_event,
-    handle_voice_state_update, record_watchdog_alert,
+    BanAuditEvent, ChannelAuditEvent, MessageAuditEvent, RoleAuditEvent, VoiceStateTracker,
+    VoiceTransition, handle_ban_audit_event, handle_channel_audit_event,
+    handle_message_audit_event, handle_role_audit_event, handle_voice_state_update,
+    record_watchdog_alert,
 };
 use nebulosa_discord::commands::economy::{
     create_command as create_economy_command, format_leaderboard_custom_id,
@@ -49,7 +50,8 @@ use twilight_model::application::interaction::{
 use twilight_model::channel::message::MessageFlags;
 use twilight_model::channel::{Channel, Message};
 use twilight_model::gateway::payload::incoming::{
-    BanAdd, ChannelCreate, GuildCreate, RoleCreate, RoleDelete, VoiceStateUpdate,
+    BanAdd, ChannelCreate, GuildCreate, MessageDelete, MessageDeleteBulk, MessageUpdate,
+    RoleCreate, RoleDelete, VoiceStateUpdate,
 };
 use twilight_model::guild::{
     AfkTimeout, DefaultMessageNotificationLevel, ExplicitContentFilter, Guild, Member, MemberFlags,
@@ -1399,6 +1401,176 @@ async fn audit_service_ignores_discord_send_failure_after_persist()
             details_json: None,
         })
         .await?;
+    assert!(non_fatal.dispatched_channel_id.is_none());
+    assert!(non_fatal.dispatch_error.is_some());
+    assert_eq!(h.audit_repo.list_audit_logs(gid, 20).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn message_audit_pipeline_handles_update_delete_and_bulk_metadata_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let audit_channel = ChannelId::new(888)?;
+    let gid = GuildId::new(100)?;
+    let gateway = Arc::new(SpyGateway::default());
+    let h = build_harness(Arc::new(MockCardRenderer::ok()), gateway)?;
+    let mut cfg = GuildConfig::new(gid);
+    cfg.locale = Locale::En;
+    cfg.audit_log_channel_id = Some(audit_channel);
+    h.guild_repo.upsert_guild_config(&cfg).await?;
+
+    // 1) Human MessageUpdate emits metadata-only `message.update` without logging body text.
+    let human_msg = make_text_message(
+        "9006",
+        "700",
+        "2",
+        false,
+        "sensitive-body-never-logged",
+        &[],
+    )?;
+    let upd_out = handle_message_audit_event(
+        MessageAuditEvent::Update(&MessageUpdate(human_msg)),
+        &h.deps,
+    )
+    .await?
+    .ok_or("expected message.update audit")?;
+    assert_eq!(upd_out.entry.kind, "message.update");
+    assert_eq!(upd_out.entry.actor_id, Some(UserId::new(2)?));
+    assert_eq!(upd_out.entry.channel_id, Some(ChannelId::new(700)?));
+    assert_eq!(upd_out.dispatched_channel_id, Some(audit_channel));
+    assert!(
+        !upd_out
+            .entry
+            .summary
+            .contains("sensitive-body-never-logged")
+    );
+    let upd_details = upd_out
+        .entry
+        .details_json
+        .as_deref()
+        .ok_or("missing message.update details_json")?;
+    assert!(!upd_details.contains("sensitive-body-never-logged"));
+    assert!(upd_details.contains("\"message_id\":9006"));
+    assert!(upd_details.contains("\"channel_id\":700"));
+    assert!(upd_details.contains("\"author_id\":2"));
+
+    // 2) MessageDelete emits `message.delete`.
+    let guild_del = MessageDelete {
+        channel_id: Id::new(700),
+        guild_id: Some(Id::new(100)),
+        id: Id::new(9007),
+    };
+    let del_out = handle_message_audit_event(MessageAuditEvent::Delete(&guild_del), &h.deps)
+        .await?
+        .ok_or("expected message.delete audit")?;
+    assert_eq!(del_out.entry.kind, "message.delete");
+    assert_eq!(del_out.entry.actor_id, None);
+    assert_eq!(del_out.entry.channel_id, Some(ChannelId::new(700)?));
+    assert_eq!(del_out.dispatched_channel_id, Some(audit_channel));
+    let del_details = del_out
+        .entry
+        .details_json
+        .as_deref()
+        .ok_or("missing message.delete details_json")?;
+    assert!(del_details.contains("\"message_id\":9007"));
+    assert!(del_details.contains("\"channel_id\":700"));
+
+    // 3) MessageDeleteBulk emits `message.delete_bulk` with ID count.
+    let guild_bulk = MessageDeleteBulk {
+        channel_id: Id::new(700),
+        guild_id: Some(Id::new(100)),
+        ids: vec![Id::new(9008), Id::new(9009), Id::new(9010)],
+    };
+    let bulk_out = handle_message_audit_event(MessageAuditEvent::DeleteBulk(&guild_bulk), &h.deps)
+        .await?
+        .ok_or("expected message.delete_bulk audit")?;
+    assert_eq!(bulk_out.entry.kind, "message.delete_bulk");
+    assert_eq!(bulk_out.entry.actor_id, None);
+    assert_eq!(bulk_out.entry.channel_id, Some(ChannelId::new(700)?));
+    assert_eq!(bulk_out.dispatched_channel_id, Some(audit_channel));
+    let bulk_details = bulk_out
+        .entry
+        .details_json
+        .as_deref()
+        .ok_or("missing message.delete_bulk details_json")?;
+    assert!(bulk_details.contains("\"message_count\":3"));
+    assert!(bulk_details.contains("\"channel_id\":700"));
+
+    assert_eq!(h.audit_repo.list_audit_logs(gid, 20).await?.len(), 3);
+    let sent = h
+        .gateway
+        .messages
+        .lock()
+        .map_err(|e| AppError::Discord(e.to_string()))?;
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|(g, c, body)| *g == gid
+        && *c == audit_channel
+        && !body.contains("sensitive-body-never-logged")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn message_audit_pipeline_skips_dms_bots_and_survives_send_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let audit_channel = ChannelId::new(888)?;
+    let gid = GuildId::new(100)?;
+    let failing_gw = Arc::new(SpyGateway {
+        fail_channel_send: true,
+        ..SpyGateway::default()
+    });
+    let h = build_harness(Arc::new(MockCardRenderer::ok()), failing_gw)?;
+    let mut cfg = GuildConfig::new(gid);
+    cfg.locale = Locale::En;
+    cfg.audit_log_channel_id = Some(audit_channel);
+    h.guild_repo.upsert_guild_config(&cfg).await?;
+
+    // 1) DM events (guild_id == None) are skipped cleanly across all three variants.
+    let mut dm_msg = make_text_message("9001", "700", "2", false, "dm secret body", &[])?;
+    dm_msg.guild_id = None;
+    assert!(
+        handle_message_audit_event(MessageAuditEvent::Update(&MessageUpdate(dm_msg)), &h.deps)
+            .await?
+            .is_none()
+    );
+    let dm_del = MessageDelete {
+        channel_id: Id::new(700),
+        guild_id: None,
+        id: Id::new(9002),
+    };
+    assert!(
+        handle_message_audit_event(MessageAuditEvent::Delete(&dm_del), &h.deps)
+            .await?
+            .is_none()
+    );
+    let dm_bulk = MessageDeleteBulk {
+        channel_id: Id::new(700),
+        guild_id: None,
+        ids: vec![Id::new(9003), Id::new(9004)],
+    };
+    assert!(
+        handle_message_audit_event(MessageAuditEvent::DeleteBulk(&dm_bulk), &h.deps)
+            .await?
+            .is_none()
+    );
+
+    // 2) Bot-authored MessageUpdate is ignored cleanly.
+    let bot_msg = make_text_message("9005", "700", "50", true, "bot edited text", &[])?;
+    assert!(
+        handle_message_audit_event(MessageAuditEvent::Update(&MessageUpdate(bot_msg)), &h.deps)
+            .await?
+            .is_none()
+    );
+    assert!(h.audit_repo.list_audit_logs(gid, 20).await?.is_empty());
+
+    // 3) Discord channel send failure remains non-fatal after local AuditLogRepo persistence.
+    let guild_del = MessageDelete {
+        channel_id: Id::new(700),
+        guild_id: Some(Id::new(100)),
+        id: Id::new(9007),
+    };
+    let non_fatal = handle_message_audit_event(MessageAuditEvent::Delete(&guild_del), &h.deps)
+        .await?
+        .ok_or("expected non-fatal message.delete audit")?;
     assert!(non_fatal.dispatched_channel_id.is_none());
     assert!(non_fatal.dispatch_error.is_some());
     assert_eq!(h.audit_repo.list_audit_logs(gid, 20).await?.len(), 1);
