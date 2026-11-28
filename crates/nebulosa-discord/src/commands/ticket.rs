@@ -137,6 +137,9 @@ pub enum TicketCommand {
     /// Configure ticket categories and up to 3 custom intake fields
     #[command(name = "category")]
     Category(TicketCategoryGroup),
+    /// Reassign an active ticket to a different category
+    #[command(name = "category-edit")]
+    CategoryEdit(TicketCategoryEditCommand),
 }
 
 /// `/ticket panel` options.
@@ -403,6 +406,20 @@ pub struct TicketCategoryDeleteCommand {
 #[command(name = "list", desc = "List configured ticket categories")]
 pub struct TicketCategoryListCommand {}
 
+/// `/ticket category-edit` options.
+#[derive(Debug, Clone, CommandModel, CreateCommand)]
+#[command(
+    name = "category-edit",
+    desc = "Reassign an active ticket to another category"
+)]
+pub struct TicketCategoryEditCommand {
+    /// Target category name or ID
+    #[command(min_length = 1, max_length = 100)]
+    pub category: String,
+    /// Ticket ID (defaults to current ticket channel)
+    pub ticket_id: Option<String>,
+}
+
 /// Builds the `/ticket` Twilight [`Command`] definition for startup command sync.
 #[must_use]
 pub fn create_command() -> Command {
@@ -547,6 +564,9 @@ pub async fn handle_interaction(
         }
         TicketCommand::Category(group) => {
             handle_category_group(&service, guild_id, &actor, locale, deps, group).await
+        }
+        TicketCommand::CategoryEdit(cmd) => {
+            handle_category_edit(interaction, &service, guild_id, &actor, &cmd).await
         }
     }
 }
@@ -1679,6 +1699,31 @@ async fn handle_category_list(
     }
     let components = build_v2_status_components("Ticket Categories", body.trim_end())?;
     v2_channel_response(components, true)
+}
+
+async fn handle_category_edit(
+    interaction: &Interaction,
+    service: &TicketService,
+    guild_id: GuildId,
+    actor: &ActorAuthority,
+    cmd: &TicketCategoryEditCommand,
+) -> Result<InteractionResponse, DiscordError> {
+    let tid =
+        resolve_target_ticket_id(interaction, service, guild_id, cmd.ticket_id.as_deref()).await?;
+    let outcome = service
+        .edit_ticket_category(guild_id, tid, actor, &cmd.category)
+        .await?;
+    let seq = format!("{:04}", outcome.ticket.sequence_number);
+    let mut body = format!(
+        "🔄 Ticket **#{seq}** reassigned to category **{}** (`{}`).",
+        outcome.category.name,
+        outcome.category.id.get()
+    );
+    if let Some(new_name) = &outcome.renamed_channel_name {
+        let _ = write!(body, "\nChannel renamed to `#{new_name}`.");
+    }
+    let components = build_accented_v2_components(None, &body, NEBULOSA_SUCCESS_ACCENT_COLOR)?;
+    v2_channel_response(components, false)
 }
 
 async fn resolve_target_ticket_id(

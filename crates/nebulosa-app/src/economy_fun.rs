@@ -424,6 +424,7 @@ impl EconomyService {
                     level: member.level,
                     xp: member.xp,
                     rank,
+                    coins: member.coins,
                 },
             };
             match renderer.render_card(req).await {

@@ -159,12 +159,14 @@ async fn renders_all_card_kinds_across_all_locales_in_webp_and_png()
             level: 14,
             xp: 48_250,
             rank: Some(3),
+            coins: 1_250,
         },
         CardKind::Rank {
             username: "Newcomer".to_owned(),
             level: 0,
             xp: 0,
             rank: None,
+            coins: 100,
         },
         CardKind::Banana {
             username: "BananaPilot".to_owned(),
@@ -252,12 +254,14 @@ fn audits_uncovered_characters_for_all_ftl_bundles_and_card_templates()
             level: 5,
             xp: 1200,
             rank: Some(1),
+            coins: 750,
         },
         CardKind::Rank {
             username: "NebulosaUser".to_owned(),
             level: 0,
             xp: 0,
             rank: None,
+            coins: 0,
         },
         CardKind::Banana {
             username: "NebulosaUser".to_owned(),

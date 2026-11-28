@@ -296,6 +296,13 @@ const CARD_STYLESHEET_CSS: &str = r"
   border: 1px solid rgba(148, 163, 184, 0.35);
   background-color: rgba(30, 41, 59, 0.72);
 }
+
+.rank-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
 ";
 
 /// Parses and validates the shared cosmic-tech Takumi CSS stylesheet.
@@ -400,7 +407,10 @@ pub(crate) fn build_card_node(
             level,
             xp,
             rank,
-        } => build_rank_node(locale, translator, &brand, username, *level, *xp, *rank),
+            coins,
+        } => build_rank_node(
+            locale, translator, &brand, username, *level, *xp, *rank, *coins,
+        ),
         CardKind::Banana {
             username,
             asset_filename,
@@ -484,6 +494,7 @@ fn build_goodbye_node(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_rank_node(
     locale: Locale,
     translator: &Translator,
@@ -492,6 +503,7 @@ fn build_rank_node(
     level: u32,
     xp: u64,
     rank: Option<u32>,
+    coins: u64,
 ) -> Result<Node, RenderError> {
     let safe_user = sanitize_display_text(username, MAX_USERNAME_CHARS);
     let progress_pct = xp_progress_percent(level, xp);
@@ -502,16 +514,12 @@ fn build_rank_node(
         args.set("rank", position);
         args.set("level", level);
         args.set("xp", xp);
-        args.set("coins", 0_u64);
+        args.set("coins", coins);
 
         let full = translator.translate(locale, "economy-rank-card", Some(&args))?;
-        // `CardKind::Rank` has no coin balance; drop the trailing coins clause cleanly.
-        let trimmed = full
-            .rsplit_once('·')
-            .map_or(full.as_str(), |(prefix, _)| prefix.trim_end());
         (
             safe_user.clone(),
-            sanitize_card_copy(trimmed),
+            sanitize_card_copy(&full),
             format!("#{position}"),
         )
     } else {
@@ -525,7 +533,14 @@ fn build_rank_node(
         (safe_user.clone(), unranked, format!("LV {level}"))
     };
 
-    let footer = progress_bar(progress_pct, "progress-fill");
+    let metrics = Node::container([
+        Node::text(format!("LV {level}")).with_class_name("metric-pill"),
+        Node::text(format!("{xp} XP")).with_class_name("metric-pill"),
+        Node::text(format!("✨ {coins}")).with_class_name("metric-pill"),
+    ])
+    .with_class_name("metric-row");
+    let footer = Node::container([metrics, progress_bar(progress_pct, "progress-fill")])
+        .with_class_name("rank-footer");
 
     Ok(card_shell(
         CardTone::Nebula,

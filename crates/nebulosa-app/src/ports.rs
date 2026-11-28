@@ -329,6 +329,8 @@ pub enum CardKind {
         xp: u64,
         /// 1-based rank, if ranked.
         rank: Option<u32>,
+        /// Current coin balance.
+        coins: u64,
     },
     /// `/banana` visual outcome card.
     Banana {
@@ -546,6 +548,16 @@ pub trait TicketChannelPort: Send + Sync {
         channel_id: ChannelId,
         reason: &'a str,
     ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    /// Renames a guild channel (best-effort, e.g. on ticket category reassignment).
+    fn rename_channel<'a>(
+        &'a self,
+        _channel_id: ChannelId,
+        _new_name: &'a str,
+        _reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Checks whether `channel_id` still exists on Discord (`Ok(false)` on 404).
     fn channel_exists(&self, channel_id: ChannelId) -> BoxFuture<'_, Result<bool, AppError>>;

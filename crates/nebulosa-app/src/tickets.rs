@@ -119,6 +119,19 @@ pub struct CloseTicketOutcome {
     pub transcript: TranscriptArchiveResult,
 }
 
+/// Outcome returned when reassigning an active ticket to another category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditTicketCategoryOutcome {
+    /// Updated ticket entity with new `category_id`.
+    pub ticket: Ticket,
+    /// Previous category ID before reassignment.
+    pub previous_category_id: CategoryId,
+    /// Target ticket category assigned to the ticket.
+    pub category: TicketCategory,
+    /// Sanitized Discord channel name if the best-effort rename succeeded.
+    pub renamed_channel_name: Option<String>,
+}
+
 /// Result of rendering, compressing, storing, and delivering an HTML transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptArchiveResult {
@@ -848,6 +861,129 @@ impl TicketService {
         .await;
 
         Ok(ticket)
+    }
+
+    /// Reassigns an active ticket to `new_category_name_or_id`, enforcing `tickets.manage`,
+    /// rejecting closed or same-category reassignments, enforcing the 1-active-ticket-per-category
+    /// invariant for `ticket.author_id`, persisting atomically, performing a best-effort Discord
+    /// channel rename (`cat-slug-seq`), and recording a `"ticket.category_edit"` audit log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] on permission denial, closed/missing ticket, unknown/same category,
+    /// duplicate active ticket in target category, or storage failure.
+    pub async fn edit_ticket_category(
+        &self,
+        guild_id: GuildId,
+        ticket_id: TicketId,
+        actor: &ActorAuthority,
+        new_category_name_or_id: &str,
+    ) -> Result<EditTicketCategoryOutcome, AppError> {
+        let cfg = self.guild_configs.get_or_default(guild_id).await?;
+        authorize_manage(actor, &cfg)?;
+
+        let mut ticket = self.get_ticket(guild_id, ticket_id).await?;
+        if ticket.status == TicketStatus::Closed {
+            return Err(AppError::Domain(DomainError::Validation(
+                "cannot edit category of a closed ticket".to_owned(),
+            )));
+        }
+
+        let trimmed = new_category_name_or_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Domain(DomainError::Validation(
+                "target category cannot be empty".to_owned(),
+            )));
+        }
+
+        let categories = self.repo.list_categories(guild_id).await?;
+        let target_category = resolve_category_match(&categories, trimmed).ok_or_else(|| {
+            AppError::Domain(DomainError::Validation(format!(
+                "ticket category '{trimmed}' not found"
+            )))
+        })?;
+
+        if target_category.id == ticket.category_id {
+            return Err(AppError::Domain(DomainError::Validation(format!(
+                "ticket is already assigned to category '{}'",
+                target_category.name
+            ))));
+        }
+
+        if let Some(existing) = self
+            .repo
+            .find_active_by_author_and_category(guild_id, ticket.author_id, target_category.id)
+            .await?
+            && existing.id != ticket.id
+        {
+            return Err(AppError::Domain(DomainError::Validation(format!(
+                "{DUPLICATE_ACTIVE_PREFIX}{}:{}",
+                existing.sequence_number, target_category.name
+            ))));
+        }
+
+        let previous_category_id = ticket.category_id;
+        let now_ms = self.clock.now_epoch_ms();
+        ticket.category_id = target_category.id;
+        ticket.last_activity_epoch_ms = ticket.last_activity_epoch_ms.max(now_ms);
+        self.repo.update_ticket(&ticket).await?;
+        self.clear_warned_activity(ticket.id);
+
+        let mut renamed_channel_name = None;
+        if let Some(cid) = ticket.channel_id {
+            let new_name =
+                sanitize_ticket_channel_name(&target_category.name, ticket.sequence_number);
+            let reason = format!(
+                "Ticket #{:04} category changed to '{}'",
+                ticket.sequence_number, target_category.name
+            );
+            match self
+                .channel_port
+                .rename_channel(cid, &new_name, &reason)
+                .await
+            {
+                Ok(()) => renamed_channel_name = Some(new_name),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        %cid,
+                        %new_name,
+                        "best-effort ticket channel rename failed; continuing"
+                    );
+                }
+            }
+        }
+
+        self.record_audit(AuditEventParams {
+            guild_id,
+            kind: "ticket.category_edit",
+            actor_id: Some(actor.user_id),
+            target_user_id: Some(ticket.author_id),
+            channel_id: ticket.channel_id,
+            summary: format!(
+                "Reassigned ticket #{:04} to category '{}' ({})",
+                ticket.sequence_number, target_category.name, target_category.id
+            ),
+            details_json: Some(
+                serde_json::json!({
+                    "ticket_id": ticket.id.get(),
+                    "previous_category_id": previous_category_id.get(),
+                    "new_category_id": target_category.id.get(),
+                    "new_category_name": target_category.name,
+                    "renamed_channel_name": renamed_channel_name,
+                })
+                .to_string(),
+            ),
+            now_ms,
+        })
+        .await;
+
+        Ok(EditTicketCategoryOutcome {
+            ticket,
+            previous_category_id,
+            category: target_category,
+            renamed_channel_name,
+        })
     }
 
     /// Closes an active ticket (authorized for ticket author or `tickets.manage` staff),
@@ -1760,6 +1896,46 @@ fn normalize_optional_text(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+fn resolve_category_match(categories: &[TicketCategory], query: &str) -> Option<TicketCategory> {
+    let trimmed = query.trim();
+    if let Ok(cid) = trimmed.parse::<CategoryId>()
+        && let Some(found) = categories.iter().find(|c| c.id == cid)
+    {
+        return Some(found.clone());
+    }
+    let needle = trimmed.to_lowercase();
+    categories
+        .iter()
+        .find(|c| c.name.trim().to_lowercase() == needle)
+        .cloned()
+}
+
+/// Formats a Discord-safe ticket channel slug `{cat-slug}-{seq:04}` (lowercase ASCII, max 100 chars).
+#[must_use]
+pub fn sanitize_ticket_channel_name(category_name: &str, sequence_number: u64) -> String {
+    let mut slug = String::with_capacity(category_name.len().min(80));
+    let mut prev_dash = true;
+    for ch in category_name.chars() {
+        if slug.len() >= 80 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("ticket");
+    }
+    format!("{slug}-{sequence_number:04}")
+}
+
 fn tr(
     translator: &Translator,
     locale: Locale,
@@ -2377,6 +2553,8 @@ mod tests {
         live_channels: Mutex<HashSet<ChannelId>>,
         deleted_channels: Mutex<Vec<ChannelId>>,
         locked_channels: Mutex<Vec<(ChannelId, bool)>>,
+        renamed_channels: Mutex<Vec<(ChannelId, String, String)>>,
+        rename_should_fail: std::sync::atomic::AtomicBool,
         messages: Mutex<HashMap<ChannelId, Vec<ArchivedMessage>>>,
     }
 
@@ -2387,6 +2565,8 @@ mod tests {
                 live_channels: Mutex::new(HashSet::new()),
                 deleted_channels: Mutex::new(Vec::new()),
                 locked_channels: Mutex::new(Vec::new()),
+                renamed_channels: Mutex::new(Vec::new()),
+                rename_should_fail: std::sync::atomic::AtomicBool::new(false),
                 messages: Mutex::new(HashMap::new()),
             }
         }
@@ -2436,6 +2616,23 @@ mod tests {
                 }
                 if let Ok(mut deleted) = self.deleted_channels.lock() {
                     deleted.push(channel_id);
+                }
+                Ok(())
+            })
+        }
+
+        fn rename_channel<'a>(
+            &'a self,
+            channel_id: ChannelId,
+            new_name: &'a str,
+            reason: &'a str,
+        ) -> BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                if self.rename_should_fail.load(Ordering::SeqCst) {
+                    return Err(AppError::Discord("429 rate limited".to_owned()));
+                }
+                if let Ok(mut renamed) = self.renamed_channels.lock() {
+                    renamed.push((channel_id, new_name.to_owned(), reason.to_owned()));
                 }
                 Ok(())
             })
@@ -3161,6 +3358,219 @@ mod tests {
                 .purge_expired_transcripts(h.guild_id, future, 100)
                 .await?;
             assert!(purged >= 1);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct MockAuditRepo(Mutex<Vec<AuditLogEntry>>);
+
+    impl AuditLogRepo for MockAuditRepo {
+        fn record_audit_log<'a>(
+            &'a self,
+            entry: &'a AuditLogEntry,
+        ) -> BoxFuture<'a, Result<(), AppError>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .map_err(|e| AppError::Storage(e.to_string()))?
+                    .push(entry.clone());
+                Ok(())
+            })
+        }
+
+        fn list_audit_logs(
+            &self,
+            guild_id: GuildId,
+            limit: u32,
+        ) -> BoxFuture<'_, Result<Vec<AuditLogEntry>, AppError>> {
+            Box::pin(async move {
+                let guard = self
+                    .0
+                    .lock()
+                    .map_err(|e| AppError::Storage(e.to_string()))?;
+                Ok(guard
+                    .iter()
+                    .filter(|e| e.guild_id == guild_id)
+                    .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                    .cloned()
+                    .collect())
+            })
+        }
+    }
+
+    async fn create_category_for_test(
+        h: &Harness,
+        admin: &ActorAuthority,
+        name: &str,
+        position: i32,
+    ) -> Result<TicketCategory, AppError> {
+        h.service
+            .upsert_category(
+                h.guild_id,
+                admin,
+                UpsertCategoryInput {
+                    category_id: None,
+                    name: name.to_owned(),
+                    emoji: None,
+                    description: None,
+                    position,
+                    custom_fields: Vec::new(),
+                },
+            )
+            .await
+    }
+
+    #[test]
+    fn edit_ticket_category_reassigns_renames_and_audits() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut h = setup_harness()?;
+        let audit_repo = Arc::new(MockAuditRepo::default());
+        h.service = h.service.with_audit_repo(audit_repo.clone());
+        let admin = make_actor(1, vec![], true)?;
+        let staff = make_actor(2, vec![h.staff_role], false)?;
+        let member = make_actor(4, vec![], false)?;
+
+        block_on(async {
+            let support = create_category_for_test(&h, &admin, "General Support", 0).await?;
+            h.clock.advance_ms(10);
+            let billing = create_category_for_test(&h, &admin, "Billing & Refunds", 1).await?;
+
+            let t1 = h
+                .service
+                .open_root_ticket(OpenRootTicketParams {
+                    guild_id: h.guild_id,
+                    author_id: member.user_id,
+                    category_id: support.id,
+                    subject: "Invoice question".to_owned(),
+                    description: None,
+                    custom_answers: Vec::new(),
+                    parent_discord_category_id: None,
+                })
+                .await?;
+
+            let edited = h
+                .service
+                .edit_ticket_category(h.guild_id, t1.ticket.id, &staff, "billing & refunds")
+                .await?;
+            assert_eq!(edited.previous_category_id, support.id);
+            assert_eq!(edited.ticket.category_id, billing.id);
+            assert_eq!(
+                edited.renamed_channel_name.as_deref(),
+                Some("billing-refunds-0001")
+            );
+            assert_eq!(
+                h.channel_port
+                    .renamed_channels
+                    .lock()
+                    .map_or(0, |r| r.len()),
+                1
+            );
+
+            let audits = audit_repo.list_audit_logs(h.guild_id, 50).await?;
+            assert!(audits.iter().any(|a| a.kind == "ticket.category_edit"));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn edit_ticket_category_enforces_guards_and_best_effort_rename()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h = setup_harness()?;
+        let admin = make_actor(1, vec![], true)?;
+        let staff = make_actor(2, vec![h.staff_role], false)?;
+        let member = make_actor(4, vec![], false)?;
+
+        block_on(async {
+            let support = create_category_for_test(&h, &admin, "General Support", 0).await?;
+            h.clock.advance_ms(10);
+            let billing = create_category_for_test(&h, &admin, "Billing & Refunds", 1).await?;
+            h.clock.advance_ms(10);
+            let vip = create_category_for_test(&h, &admin, "💎", 2).await?;
+
+            let t1 = h
+                .service
+                .open_root_ticket(OpenRootTicketParams {
+                    guild_id: h.guild_id,
+                    author_id: member.user_id,
+                    category_id: billing.id,
+                    subject: "Existing billing".to_owned(),
+                    description: None,
+                    custom_answers: Vec::new(),
+                    parent_discord_category_id: None,
+                })
+                .await?;
+            h.clock.advance_ms(10);
+            let t2 = h
+                .service
+                .open_root_ticket(OpenRootTicketParams {
+                    guild_id: h.guild_id,
+                    author_id: member.user_id,
+                    category_id: support.id,
+                    subject: "Second ticket".to_owned(),
+                    description: None,
+                    custom_answers: Vec::new(),
+                    parent_discord_category_id: None,
+                })
+                .await?;
+
+            // Member without TicketsManage, same category, and unknown category are rejected.
+            assert!(
+                h.service
+                    .edit_ticket_category(h.guild_id, t1.ticket.id, &member, "General Support")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                h.service
+                    .edit_ticket_category(h.guild_id, t2.ticket.id, &staff, "General Support")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                h.service
+                    .edit_ticket_category(h.guild_id, t2.ticket.id, &staff, "Missing")
+                    .await
+                    .is_err()
+            );
+
+            // Duplicate-active guard blocks moving t2 into Billing & Refunds.
+            let dup_err = h
+                .service
+                .edit_ticket_category(h.guild_id, t2.ticket.id, &staff, &billing.id.to_string())
+                .await
+                .err()
+                .ok_or("expected duplicate active rejection")?;
+            assert!(matches!(
+                dup_err,
+                AppError::Domain(DomainError::Validation(ref msg))
+                    if parse_duplicate_active_message(msg).is_some()
+            ));
+
+            // Best-effort channel rename: rate-limit error does not fail category update.
+            h.channel_port
+                .rename_should_fail
+                .store(true, Ordering::SeqCst);
+            let edited_with_warn = h
+                .service
+                .edit_ticket_category(h.guild_id, t2.ticket.id, &staff, &vip.id.to_string())
+                .await?;
+            assert_eq!(edited_with_warn.ticket.category_id, vip.id);
+            assert_eq!(edited_with_warn.renamed_channel_name, None);
+            assert_eq!(sanitize_ticket_channel_name("💎", 2), "ticket-0002");
+
+            // Closed tickets reject category-edit.
+            h.service
+                .close(h.guild_id, t2.ticket.id, &staff, "Nebula", None, false)
+                .await?;
+            assert!(
+                h.service
+                    .edit_ticket_category(h.guild_id, t2.ticket.id, &staff, "General Support")
+                    .await
+                    .is_err()
+            );
             Ok::<_, Box<dyn std::error::Error>>(())
         })?;
         Ok(())

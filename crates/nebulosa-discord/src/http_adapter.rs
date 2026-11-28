@@ -351,6 +351,24 @@ impl TicketChannelPort for TwilightRestAdapter {
         })
     }
 
+    fn rename_channel<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        new_name: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let req = self
+                .http
+                .update_channel(tw_channel(channel_id))
+                .name(new_name);
+            with_optional_reason(req, reason)
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?;
+            Ok(())
+        })
+    }
+
     fn channel_exists(&self, channel_id: ChannelId) -> BoxFuture<'_, Result<bool, AppError>> {
         Box::pin(async move {
             match self.http.channel(tw_channel(channel_id)).await {
@@ -1053,6 +1071,36 @@ mod tests {
             .ok_or("missing PUT permissions request")?;
         let put_json: serde_json::Value = serde_json::from_slice(&put_req.body)?;
         assert_eq!(put_json["deny"], "1024");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_channel_port_rename_channel_hits_patch_with_audit_reason()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        let cid = ChannelId::new(500)?;
+
+        Mock::given(method("PATCH"))
+            .and(path("/api/v10/channels/500"))
+            .and(header("x-audit-log-reason", "category%2Dedit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "500", "type": 0, "guild_id": "100", "name": "billing-0001"
+            })))
+            .mount(&server)
+            .await;
+
+        let adapter = TwilightRestAdapter::new(wiremock_http(&server));
+        adapter
+            .rename_channel(cid, "billing-0001", "category-edit")
+            .await?;
+
+        let requests = server.received_requests().await.ok_or("missing requests")?;
+        let patch_req = requests
+            .into_iter()
+            .find(|req| req.method.as_str() == "PATCH" && req.url.path().ends_with("/channels/500"))
+            .ok_or("missing PATCH channels/500 request")?;
+        let patch_json: serde_json::Value = serde_json::from_slice(&patch_req.body)?;
+        assert_eq!(patch_json["name"], "billing-0001");
         Ok(())
     }
 }

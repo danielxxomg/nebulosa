@@ -420,6 +420,8 @@ struct SpyDiscordPorts {
     live_channels: Mutex<HashSet<ChannelId>>,
     deleted_channels: Mutex<Vec<ChannelId>>,
     locked_channels: Mutex<Vec<(ChannelId, bool)>>,
+    renamed_channels: Mutex<Vec<(ChannelId, String, String)>>,
+    rename_should_fail: AtomicBool,
     messages: Mutex<HashMap<ChannelId, Vec<ArchivedMessage>>>,
     sent_channel_msgs: Mutex<Vec<(ChannelId, String)>>,
     dm_files: Mutex<Vec<(UserId, String, Vec<u8>)>>,
@@ -434,6 +436,8 @@ impl Default for SpyDiscordPorts {
             live_channels: Mutex::new(HashSet::new()),
             deleted_channels: Mutex::new(Vec::new()),
             locked_channels: Mutex::new(Vec::new()),
+            renamed_channels: Mutex::new(Vec::new()),
+            rename_should_fail: AtomicBool::new(false),
             messages: Mutex::new(HashMap::new()),
             sent_channel_msgs: Mutex::new(Vec::new()),
             dm_files: Mutex::new(Vec::new()),
@@ -492,6 +496,23 @@ impl TicketChannelPort for SpyDiscordPorts {
             }
             if let Ok(mut deleted) = self.deleted_channels.lock() {
                 deleted.push(channel_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn rename_channel<'a>(
+        &'a self,
+        channel_id: ChannelId,
+        new_name: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            if self.rename_should_fail.load(Ordering::SeqCst) {
+                return Err(AppError::Discord("429 Too Many Requests".to_owned()));
+            }
+            if let Ok(mut renamed) = self.renamed_channels.lock() {
+                renamed.push((channel_id, new_name.to_owned(), reason.to_owned()));
             }
             Ok(())
         })
@@ -1151,6 +1172,7 @@ fn ticket_command_schema_exposes_all_subcommands_and_localizations() {
         "timer",
         "note",
         "category",
+        "category-edit",
     ] {
         assert!(names.contains(expected), "missing subcommand {expected}");
     }
@@ -1629,5 +1651,175 @@ async fn inactivity_36h_warn_48h_close_reconcile_and_maintenance_shutdown()
         .await?
         .ok_or("missing ticket")?;
     assert_eq!(closed_ticket.status, TicketStatus::Closed);
+    Ok(())
+}
+
+async fn upsert_test_category(
+    env: &TestEnv,
+    id: u64,
+    name: &str,
+    position: i32,
+) -> Result<TicketCategory, Box<dyn std::error::Error>> {
+    let cat = TicketCategory::new(
+        CategoryId::new(id)?,
+        env.guild_id,
+        name,
+        None,
+        None,
+        position,
+        Vec::new(),
+    )?;
+    env.ticket_repo.upsert_category(&cat).await?;
+    Ok(cat)
+}
+
+#[tokio::test]
+async fn category_edit_reassigns_ticket_renames_channel_and_audits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = setup_env().await?;
+    let gid = env.guild_id.get();
+    let (_billing, ticket, ticket_chan) = open_billing_ticket_for_test(&env).await?;
+    let escalation = upsert_test_category(&env, 12, "Tech & Escalations", 1).await?;
+
+    // Non-staff requester is denied.
+    let (denied_ix, denied_data) = make_cmd_interaction(
+        gid,
+        ticket_chan,
+        4_001,
+        &[],
+        Permissions::empty(),
+        vec![subcmd(
+            "category-edit",
+            vec![str_opt("category", "Tech & Escalations")],
+        )],
+    );
+    assert!(
+        handle_interaction(&denied_ix, &denied_data, &env.cache, &env.deps)
+            .await
+            .is_err()
+    );
+
+    // Staff reassigns ticket from inside its channel -> updates DB, renames channel, audits.
+    let (edit_ix, edit_data) = make_cmd_interaction(
+        gid,
+        ticket_chan,
+        2_001,
+        &[env.staff_role.get()],
+        Permissions::empty(),
+        vec![subcmd(
+            "category-edit",
+            vec![str_opt("category", "Tech & Escalations")],
+        )],
+    );
+    let edit_resp = handle_interaction(&edit_ix, &edit_data, &env.cache, &env.deps).await?;
+    let edit_json = assert_v2_response(&edit_resp)?;
+    assert!(edit_json.contains("Tech & Escalations"));
+    assert!(edit_json.contains("tech-escalations-0001"));
+
+    let updated = env
+        .ticket_repo
+        .get_ticket(env.guild_id, ticket.id)
+        .await?
+        .ok_or("missing updated ticket")?;
+    assert_eq!(updated.category_id, escalation.id);
+    {
+        let renamed = env
+            .spy
+            .renamed_channels
+            .lock()
+            .map_err(|e| AppError::Discord(e.to_string()))?;
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].0.get(), ticket_chan);
+        assert_eq!(renamed[0].1, "tech-escalations-0001");
+    }
+
+    let audits = env.audit_repo.list_audit_logs(env.guild_id, 50).await?;
+    assert!(audits.iter().any(|a| a.kind == "ticket.category_edit"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn category_edit_enforces_duplicate_closed_and_best_effort_rename()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = setup_env().await?;
+    let gid = env.guild_id.get();
+    let (_billing, first_ticket, first_chan) = open_billing_ticket_for_test(&env).await?;
+    let escalation = upsert_test_category(&env, 12, "Tech & Escalations", 1).await?;
+    let vip = upsert_test_category(&env, 13, "VIP Queue", 2).await?;
+
+    // Open a second ticket for the same author under Tech & Escalations -> blocks moving first_ticket there.
+    let (open2_ix, open2_data) = make_cmd_interaction(
+        gid,
+        1_000,
+        4_001,
+        &[],
+        Permissions::empty(),
+        vec![subcmd(
+            "open",
+            vec![
+                str_opt("category", "Tech & Escalations"),
+                str_opt("subject", "Second issue"),
+            ],
+        )],
+    );
+    assert_v2_response(&handle_interaction(&open2_ix, &open2_data, &env.cache, &env.deps).await?)?;
+
+    let (dup_ix, dup_data) = make_cmd_interaction(
+        gid,
+        first_chan,
+        2_001,
+        &[env.staff_role.get()],
+        Permissions::empty(),
+        vec![subcmd(
+            "category-edit",
+            vec![str_opt("category", &escalation.id.to_string())],
+        )],
+    );
+    assert!(
+        handle_interaction(&dup_ix, &dup_data, &env.cache, &env.deps)
+            .await
+            .is_err()
+    );
+
+    // Best-effort rename failure still succeeds and persists the new category.
+    env.spy.rename_should_fail.store(true, Ordering::SeqCst);
+    let (vip_ix, vip_data) = make_cmd_interaction(
+        gid,
+        1_000,
+        2_001,
+        &[env.staff_role.get()],
+        Permissions::empty(),
+        vec![subcmd(
+            "category-edit",
+            vec![
+                str_opt("category", &vip.id.to_string()),
+                str_opt("ticket_id", &first_ticket.id.to_string()),
+            ],
+        )],
+    );
+    let vip_resp = handle_interaction(&vip_ix, &vip_data, &env.cache, &env.deps).await?;
+    assert!(assert_v2_response(&vip_resp)?.contains("VIP Queue"));
+    let moved = env
+        .ticket_repo
+        .get_ticket(env.guild_id, first_ticket.id)
+        .await?
+        .ok_or("missing moved ticket")?;
+    assert_eq!(moved.category_id, vip.id);
+
+    // Closed ticket rejects category-edit.
+    let (close_ix, close_data) = make_cmd_interaction(
+        gid,
+        first_chan,
+        2_001,
+        &[env.staff_role.get()],
+        Permissions::empty(),
+        vec![subcmd("close", vec![])],
+    );
+    assert_v2_response(&handle_interaction(&close_ix, &close_data, &env.cache, &env.deps).await?)?;
+    assert!(
+        handle_interaction(&vip_ix, &vip_data, &env.cache, &env.deps)
+            .await
+            .is_err()
+    );
     Ok(())
 }
