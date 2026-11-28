@@ -460,7 +460,7 @@ impl StoragePort for DualDbAdapter {
 pub async fn probe_supabase_connection(database_url: &str) -> Result<(), DbError> {
     let pool = build_pg_pool_lazy(database_url, 1)
         .map_err(|err| DbError::InvalidConfig(sanitize_pg_error(&err.to_string(), database_url)))?;
-    let query_fut = sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&pool);
+    let query_fut = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool);
     let outcome = tokio::time::timeout(LIVE_PROBE_TIMEOUT, query_fut).await;
     let _ = tokio::time::timeout(Duration::from_millis(200), pool.close()).await;
     match outcome {

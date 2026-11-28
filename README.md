@@ -64,7 +64,7 @@ flowchart TB
 
 | Crate | Responsibility | Key Dependencies |
 |---|---|---|
-| [`crates/nebulosa-domain`](crates/nebulosa-domain) | Pure entities, snowflake IDs, RBAC permission matrix, validation rules | `serde`, `thiserror` |
+| [`crates/nebulosa-domain`](crates/nebulosa-domain) | Pure entities, snowflake IDs, RBAC permission matrix, validation rules | `thiserror` (zero IO) |
 | [`crates/nebulosa-app`](crates/nebulosa-app) | Use-case services (`config_service`, `greetings`, `moderation`, `tickets`, `economy_fun`, `audit`, `help`), L1 `moka` cache, `Translator`, driven port traits | `moka`, `fluent`, `fluent-bundle`, `flate2` |
 | [`crates/nebulosa-db`](crates/nebulosa-db) | Turso local DB (`default-features = false`), atomic `sync_outbox`, idempotent Supabase Postgres drain worker, cold-start hydration, retention cleanup | `turso`, `sqlx` |
 | [`crates/nebulosa-render`](crates/nebulosa-render) | Takumi SVG/HTML-to-WebP/PNG card renderer, `Semaphore` worker pool, disk font loader, uncovered glyph verification | `takumi`, `tokio` |

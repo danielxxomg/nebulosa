@@ -1,7 +1,7 @@
 ---
 name: nebulosa-twilight-sqlx
 description: "Trigger: twilight, Components V2, turso, sqlx, Supavisor, takumi, fluent. Enforce NebulosaBotRust Discord, dual-DB, render, and i18n invariants."
-license: MIT
+license: AGPL-3.0-only
 metadata:
   author: "danielxxomg"
   version: "1.0"

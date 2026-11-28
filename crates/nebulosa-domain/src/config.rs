@@ -137,7 +137,9 @@ pub struct XpConfig {
     pub xp_per_message: u32,
     /// Per-member cooldown in seconds between XP awards (default `60`).
     pub cooldown_secs: u64,
-    /// Minimum trimmed character length required to earn XP (default `3`).
+    /// Minimum trimmed character length required to earn XP (default `0` so passive XP
+    /// works out of the box without privileged `Intents::MESSAGE_CONTENT`; increase via
+    /// `/config xp` only when content inspection is enabled).
     pub min_chars: usize,
     /// Channels excluded from earning XP.
     pub ignored_channels: BTreeSet<ChannelId>,
@@ -157,7 +159,7 @@ impl Default for XpConfig {
             enabled: true,
             xp_per_message: 10,
             cooldown_secs: 60,
-            min_chars: 3,
+            min_chars: 0,
             ignored_channels: BTreeSet::new(),
             base_xp: 100,
             notify_channel_id: None,
@@ -404,6 +406,8 @@ mod tests {
         let r5 = RoleId::new(50)?;
         let r10 = RoleId::new(60)?;
         let mut xp = XpConfig::default();
+        assert!(xp.is_message_eligible("", active, false, None));
+        xp.min_chars = 3;
         xp.ignored_channels.insert(ignored);
         xp.level_roles = vec![
             LevelRoleTier {

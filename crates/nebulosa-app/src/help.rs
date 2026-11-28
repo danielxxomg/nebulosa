@@ -458,7 +458,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
             ja: "カテゴリパネル、3項目モーダル、サブチケット、36h/48h自動クローズとHTMLログ対応。",
             zh_cn: "分类面板、三字段表单、子工单、V2 管理栏、36h/48h 自动关闭与 HTML 记录。",
         },
-        usage: "/ticket <panel|open|claim|transfer|unclaim|close|reopen|subticket|note|timer>",
+        usage: "/ticket <panel|open|subticket|list|claim|unclaim|transfer|close|reopen|transcript|timer|note|category|category-edit>",
         search_tokens: &[
             "ticket",
             "tickets",
