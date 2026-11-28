@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nebulosa_app::greetings::GreetingQueue;
@@ -106,6 +107,32 @@ pub async fn sync_command_tree(
     Ok(())
 }
 
+/// Clears any legacy guild-scoped slash commands across `guild_ids` by submitting an empty
+/// command list to `PUT /applications/{app_id}/guilds/{guild_id}/commands`.
+///
+/// Used when running with global commands (`dev_guild_id == None`) so stale per-guild
+/// commands from earlier bot versions do not shadow or duplicate the clean global tree.
+///
+/// # Errors
+///
+/// Returns [`DiscordError::Http`] if Discord rejects the guild command overwrite.
+pub async fn clear_guild_commands(
+    http: &HttpClient,
+    application_id: Id<ApplicationMarker>,
+    guild_ids: &[Id<GuildMarker>],
+) -> Result<usize, DiscordError> {
+    let client = http.interaction(application_id);
+    let mut cleared = 0usize;
+    for &guild_id in guild_ids {
+        client
+            .set_guild_commands(guild_id, &[])
+            .await
+            .map_err(|err| DiscordError::Http(err.to_string()))?;
+        cleared += 1;
+    }
+    Ok(cleared)
+}
+
 /// Production multi-shard Discord bot runtime managing Gateway shards, minimal cache,
 /// REST client, and clean command synchronization.
 #[derive(Clone)]
@@ -116,6 +143,7 @@ pub struct DiscordBot {
     cache: Arc<DefaultInMemoryCache>,
     voice_tracker: Arc<VoiceStateTracker>,
     greeting_queue: Option<GreetingQueue>,
+    purged_legacy_guild_commands: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for DiscordBot {
@@ -150,6 +178,7 @@ impl DiscordBot {
             cache: Arc::new(default_cache()),
             voice_tracker: Arc::new(VoiceStateTracker::new()),
             greeting_queue: None,
+            purged_legacy_guild_commands: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -315,6 +344,7 @@ fn handle_gateway_event(
                 guilds = ready.guilds.len(),
                 "Discord shard ready"
             );
+            spawn_legacy_guild_command_cleanup(bot, app_id, &ready);
         }
         Event::InteractionCreate(ix) => {
             let bot_clone = bot.clone();
@@ -373,26 +403,7 @@ fn handle_gateway_event(
         }
         Event::MessageCreate(msg) => {
             if msg.guild_id.is_some() && !msg.author.bot {
-                let bot_clone = bot.clone();
-                tokio::spawn(async move {
-                    if let Err(err) =
-                        economy::handle_message_xp(&msg, &bot_clone.cache, &bot_clone.deps).await
-                    {
-                        tracing::warn!(error = %err, "passive message XP handler failed");
-                    }
-                    if let Some(tw_gid) = msg.guild_id
-                        && let (Ok(gid), Ok(cid), Ok(svc)) = (
-                            GuildId::new(tw_gid.get()),
-                            ChannelId::new(msg.channel_id.get()),
-                            ticket::build_ticket_service(&bot_clone.deps),
-                        )
-                        && let Err(err) = svc
-                            .touch_activity(gid, cid, SystemClock.now_epoch_ms())
-                            .await
-                    {
-                        tracing::warn!(error = %err, "ticket touch_activity failed");
-                    }
-                });
+                spawn_message_create_handler(bot.clone(), msg);
             }
         }
         Event::VoiceStateUpdate(ev) => {
@@ -407,6 +418,60 @@ fn handle_gateway_event(
         }
         other => spawn_audit_gateway_event(other, bot),
     }
+}
+
+fn spawn_message_create_handler(
+    bot_clone: DiscordBot,
+    msg: Box<twilight_model::gateway::payload::incoming::MessageCreate>,
+) {
+    tokio::spawn(async move {
+        if let Err(err) = economy::handle_message_xp(&msg, &bot_clone.cache, &bot_clone.deps).await
+        {
+            tracing::warn!(error = %err, "passive message XP handler failed");
+        }
+        if let Some(tw_gid) = msg.guild_id
+            && let (Ok(gid), Ok(cid), Ok(svc)) = (
+                GuildId::new(tw_gid.get()),
+                ChannelId::new(msg.channel_id.get()),
+                ticket::build_ticket_service(&bot_clone.deps),
+            )
+            && let Err(err) = svc
+                .touch_activity(gid, cid, SystemClock.now_epoch_ms())
+                .await
+        {
+            tracing::warn!(error = %err, "ticket touch_activity failed");
+        }
+    });
+}
+
+fn spawn_legacy_guild_command_cleanup(
+    bot: &DiscordBot,
+    app_id: Id<ApplicationMarker>,
+    ready: &twilight_model::gateway::payload::incoming::Ready,
+) {
+    if bot.config.dev_guild_id.is_some()
+        || ready.guilds.is_empty()
+        || bot
+            .purged_legacy_guild_commands
+            .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+
+    let http = Arc::clone(&bot.http);
+    let guild_ids: Vec<Id<GuildMarker>> = ready.guilds.iter().map(|g| g.id).collect();
+    tokio::spawn(async move {
+        match clear_guild_commands(&http, app_id, &guild_ids).await {
+            Ok(cleared) => tracing::info!(
+                cleared_guilds = cleared,
+                "cleared stale per-guild slash commands so clean global tree applies"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err,
+                "failed clearing legacy per-guild slash commands"
+            ),
+        }
+    });
 }
 
 fn spawn_audit_gateway_event(event: Event, bot: &DiscordBot) {
@@ -512,6 +577,38 @@ mod tests {
 
         sync_command_tree(&http, Id::new(111), Some(Id::new(222)), &commands).await?;
         sync_command_tree(&http, Id::new(111), None, &commands).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_guild_commands_empties_each_guild_command_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v10/applications/111/guilds/222/commands"))
+            .and(wiremock::matchers::body_json(serde_json::json!([])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v10/applications/111/guilds/333/commands"))
+            .and(wiremock::matchers::body_json(serde_json::json!([])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let host = server.uri().trim_start_matches("http://").to_owned();
+        let http = HttpClient::builder()
+            .token("Bot test".to_owned())
+            .proxy(host, true)
+            .ratelimiter(None)
+            .build();
+
+        let cleared =
+            clear_guild_commands(&http, Id::new(111), &[Id::new(222), Id::new(333)]).await?;
+        assert_eq!(cleared, 2);
         Ok(())
     }
 }
