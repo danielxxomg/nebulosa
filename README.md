@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9B5DE5.svg" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-9B5DE5.svg" alt="AGPL-3.0-only License" /></a>
   <img src="https://img.shields.io/badge/rust-edition%202024%20%7C%201.94%2B-A855F7.svg" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/twilight-0.18%20Components%20V2-00E5FF.svg" alt="Twilight 0.18" />
   <img src="https://img.shields.io/badge/locales-es%20%7C%20en%20%7C%20ja%20%7C%20zh--CN-FF2E97.svg" alt="Locales" />
@@ -253,4 +253,4 @@ cargo test -p nebulosa-render --test render_cards audits_uncovered_characters --
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE).

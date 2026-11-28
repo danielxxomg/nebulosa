@@ -27,7 +27,7 @@
 
 - **S6 — Project-Local Skills, Git, & Personality-Aligned Documentation:**
   - User requirement: "las skills que instales las instalaras unicamente para este proyecto." / "Extra: Es importante un README, diagramas, docs de documentacion afinados con la personalidad del bot." / "SI usa Context7 porfa y crea una skill si puedes." / "git init ... MIT"
-  - Settled (Q13, Q14, Q17): `git init` (`main`), hardened `.gitignore`, MIT `LICENSE`, project-local vetted skills in `.agents/skills/` (including `tt-a1i/archify` in `on-demand` mode), custom project skill `.agents/skills/nebulosa-twilight-sqlx/SKILL.md` backed by Context7, plus personality-aligned `README.md`, Mermaid + Archify architecture/dataflow/lifecycle/ERD diagrams, and developer/admin docs.
+  - Settled (Q13, Q14, Q17, L7): `git init` (`main`), hardened `.gitignore`, `AGPL-3.0-only` `LICENSE` (updated from initial MIT per L7), project-local vetted skills in `.agents/skills/` (including `tt-a1i/archify` in `on-demand` mode), custom project skill `.agents/skills/nebulosa-twilight-sqlx/SKILL.md` backed by Context7, plus personality-aligned `README.md`, Mermaid + Archify architecture/dataflow/lifecycle/ERD diagrams, and developer/admin docs.
 
 ## Tasks
 
@@ -52,3 +52,4 @@
 - **L4 (2026-11-27 12:26):** Round 2 answers verbatim: `Q7. Va. Q8. Va. Q9. Va. Q10. Va. Q11. Disenalas tu mismo, en SVG o algo asi, podemos usar de referencia el banana.webp. Q12. Va si!. Q13. Va perfecto usalas! PAra twilight usa`
 - **L5 (2026-11-27 12:28):** Round 3 answers verbatim: `Q14. SI usa Context7 porfa y crea una skill si puedes. Q15. Va. Q16. Va. Q17. Va si correcto hazlo!.`
 - **L6 (2026-11-27 12:28):** Swarm research & audit completed (#6 legacy-auditor, #7 db-sync-researcher, #8 & #11 rust-discord-researcher, #10 skills-scout) + coordinator Context7 checks (`twilight`, `takumi`, `turso`, `sqlx`, `fluent-rs`). Discovered 6 missing banana files in `Nebulosa-Assets/assets/images/banana/`, `takumi-raster` unconditional `libwebp-sys` C dependency (CI/gcc build required), `fluent-bundle` default Unicode isolation marks (`set_use_isolating(false)` required), and `turso` default `mimalloc` allocator (`default-features = false`).
+- **L7 (2026-11-27 19:25):** User approved public GitHub repository `danielxxomg/NebulosaBotRust` and requested stronger copyleft license (`vamos con " AGPL-3.0-only "`): switched workspace `LICENSE`, `Cargo.toml`, and `README.md` from MIT to `AGPL-3.0-only`.
