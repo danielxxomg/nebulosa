@@ -312,7 +312,7 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
         id: "config",
         command: "/config",
         module: HelpModule::Config,
-        availability: CommandAvailability::Upcoming { phase: "v1.1" },
+        availability: CommandAvailability::Active,
         aliases: &[
             "settings",
             "thresholds",
@@ -328,12 +328,12 @@ const STANDARD_ENTRIES: &[HelpEntry] = &[
             zh_cn: "高级服务器配置",
         },
         summary: LocalizedText {
-            es: "Ajustes finos de umbrales de advertencias, roles por permiso y retención; base activa en /setup.",
-            en: "Fine-grained warn thresholds, per-permission role matrix, and retention; core controls live in /setup.",
-            ja: "警告しきい値や権限ロール詳細を設定予定。基本設定は /setup で利用可能です。",
-            zh_cn: "精细化警告阈值、权限角色矩阵与保留策略配置；核心配置已在 /setup 中上线。",
+            es: "Ajustes de umbrales de advertencias, matriz de permisos por rol, XP/niveles y retención.",
+            en: "Granular warn thresholds, per-permission role matrix, XP/level tiers, and retention settings.",
+            ja: "警告しきい値、権限ロール行列、XP・レベル報酬、保持期間を設定します。",
+            zh_cn: "精细化警告阈值、权限角色矩阵、经验与等级奖励及保留策略配置。",
         },
-        usage: "/config (use /setup today)",
+        usage: "/config <view|thresholds|permissions|xp|retention>",
         search_tokens: &[
             "config",
             "settings",
@@ -771,19 +771,14 @@ mod tests {
         assert_eq!(present_modules.len(), 7);
 
         for active_id in [
-            "setup", "doctor", "info", "help", "greeting", "mod", "ticket", "economy", "fun",
+            "setup", "doctor", "info", "help", "config", "greeting", "mod", "ticket", "economy",
+            "fun",
         ] {
             let entry = catalog.resolve(active_id);
             assert!(entry.is_some(), "missing active command {active_id}");
             if let Some(entry) = entry {
                 assert!(entry.availability.is_active());
             }
-        }
-
-        if let Some(config_entry) = catalog.resolve("config") {
-            assert!(!config_entry.availability.is_active());
-        } else {
-            panic!("missing upcoming config module entry");
         }
     }
 

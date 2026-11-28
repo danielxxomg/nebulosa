@@ -548,7 +548,8 @@ async fn doctor_renders_diagnostics_and_refreshes_v2() -> Result<(), Box<dyn std
     assert_eq!(
         names,
         vec![
-            "setup", "doctor", "info", "help", "greeting", "mod", "ticket", "economy", "fun"
+            "setup", "doctor", "info", "help", "config", "greeting", "mod", "ticket", "economy",
+            "fun"
         ]
     );
 
@@ -743,7 +744,7 @@ async fn dispatch_interaction_routes_vertical_commands_and_v2_handlers()
         .ok_or("fun components")?;
     validate_v2_components(fun_comps)?;
 
-    for cmd in ["greeting", "mod", "ticket", "economy"] {
+    for cmd in ["config", "greeting", "mod", "ticket", "economy"] {
         let ix = guild_command_interaction(
             4,
             vec![],

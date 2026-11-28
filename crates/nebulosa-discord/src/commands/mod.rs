@@ -1,5 +1,6 @@
 //! Native Components V2 slash commands, autocomplete, and component routing.
 
+pub mod config;
 pub mod doctor;
 pub mod economy;
 pub mod fun;
@@ -47,6 +48,7 @@ pub fn registered_commands() -> Vec<Command> {
         doctor::DoctorCommand::create_command().into(),
         info::InfoCommand::create_command().into(),
         help::HelpCommand::create_command().into(),
+        config::create_command(),
         greeting::create_command(),
         moderation::create_command(),
         ticket::create_command(),
@@ -100,6 +102,7 @@ pub async fn dispatch_interaction(
                             .await
                     }
                     "help" => help::handle_command(cmd, deps, locale),
+                    "config" => config::handle_interaction(interaction, cmd, cache, deps).await,
                     "greeting" => greeting::handle_interaction(interaction, cmd, cache, deps).await,
                     "mod" => moderation::handle_interaction(interaction, cmd, cache, deps).await,
                     "ticket" => ticket::handle_interaction(interaction, cmd, cache, deps).await,

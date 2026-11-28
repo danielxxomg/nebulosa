@@ -1138,7 +1138,8 @@ fn t8b_probe_i18n_keys_and_command_tree_parity() -> Result<(), Box<dyn std::erro
     assert_eq!(
         names,
         vec![
-            "setup", "doctor", "info", "help", "greeting", "mod", "ticket", "economy", "fun"
+            "setup", "doctor", "info", "help", "config", "greeting", "mod", "ticket", "economy",
+            "fun"
         ]
     );
     Ok(())
