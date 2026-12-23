@@ -19,8 +19,9 @@ use sqlx::postgres::PgPoolOptions;
 
 use self::common::{TempDbDir, TestClock};
 use nebulosa_db::{
-    DbConfig, DualDbAdapter, MAX_SUPABASE_CONNECTIONS, POSTGRES_MIGRATION_0001,
-    TURSO_MIGRATION_0001, build_pg_connect_options, build_pg_pool_lazy,
+    DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES, DbConfig, DualDbAdapter, MAX_SUPABASE_CONNECTIONS,
+    POSTGRES_MIGRATION_0001, TURSO_MIGRATION_0001, TURSO_MIGRATION_0002, build_pg_connect_options,
+    build_pg_pool_lazy,
 };
 
 mod common {
@@ -104,7 +105,7 @@ async fn migrations_are_idempotent_and_create_all_ten_turso_tables()
             "missing table {expected} in {tables:?}"
         );
     }
-    assert_eq!(mem_adapter.applied_turso_migrations().await?.len(), 1);
+    assert_eq!(mem_adapter.applied_turso_migrations().await?.len(), 2);
 
     // temp_dir persistent database
     let tmp = TempDbDir::new("nebulosa_db_mig");
@@ -113,11 +114,12 @@ async fn migrations_are_idempotent_and_create_all_ten_turso_tables()
         turso_path: db_path.clone(),
         supabase_url: None,
         supabase_max_connections: 3,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     })
     .await?;
     assert!(db_path.exists());
     disk_adapter.run_turso_migrations().await?;
-    assert_eq!(disk_adapter.applied_turso_migrations().await?.len(), 1);
+    assert_eq!(disk_adapter.applied_turso_migrations().await?.len(), 2);
     Ok(())
 }
 
@@ -130,6 +132,7 @@ async fn guild_config_roundtrips_high_bit_snowflakes_and_emits_outbox()
             turso_path: PathBuf::from(":memory:"),
             supabase_url: None,
             supabase_max_connections: 5,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         },
         Arc::new(TestClock {
             now: Arc::clone(&clock),
@@ -179,6 +182,48 @@ async fn guild_config_roundtrips_high_bit_snowflakes_and_emits_outbox()
     Ok(())
 }
 
+async fn assert_ticket_notes_and_close(
+    adapter: &DualDbAdapter,
+    g1: GuildId,
+    g2: GuildId,
+    author: UserId,
+    staff: UserId,
+    cat_id: CategoryId,
+    root: &mut Ticket,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let note = TicketNote::new(1, root.id, g1, staff, "Verified logs", 0, 12_000)?;
+    adapter.add_note(&note).await?;
+    assert_eq!(adapter.list_notes(g1, root.id).await?, vec![note.clone()]);
+    assert_eq!(
+        adapter.list_notes(g2, root.id).await?,
+        Vec::<TicketNote>::new()
+    );
+    assert!(!adapter.delete_note(g1, root.id, 1, author).await?);
+    assert!(!adapter.delete_note(g2, root.id, 1, staff).await?);
+    assert!(adapter.delete_note(g1, root.id, 1, staff).await?);
+    assert_eq!(
+        adapter.list_notes(g1, root.id).await?,
+        Vec::<TicketNote>::new()
+    );
+
+    root.claim(staff)?;
+    root.close(20_000)?;
+    adapter.update_ticket(root).await?;
+    let reloaded = adapter.get_ticket(g1, root.id).await?;
+    assert_eq!(
+        reloaded.as_ref().map(|t| t.status),
+        Some(TicketStatus::Closed)
+    );
+    assert_eq!(
+        adapter
+            .find_active_by_author_and_category(g1, author, cat_id)
+            .await?,
+        None
+    );
+    assert_eq!(adapter.list_active_tickets(g1).await?, Vec::<Ticket>::new());
+    Ok(())
+}
+
 #[tokio::test]
 async fn ticket_repo_atomic_sequences_crud_notes_and_tenant_isolation()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -221,7 +266,10 @@ async fn ticket_repo_atomic_sequences_crud_notes_and_tenant_isolation()
     )?;
     adapter.upsert_category(&cat).await?;
     assert_eq!(adapter.list_categories(g1).await?, vec![cat.clone()]);
-    assert!(adapter.list_categories(g2).await?.is_empty());
+    assert_eq!(
+        adapter.list_categories(g2).await?,
+        Vec::<TicketCategory>::new()
+    );
     assert!(!adapter.delete_category(g2, cat_id).await?);
     assert!(adapter.delete_category(g1, cat_id).await?);
     assert!(!adapter.delete_category(g1, cat_id).await?);
@@ -261,35 +309,9 @@ async fn ticket_repo_atomic_sequences_crud_notes_and_tenant_isolation()
         Some(root.clone())
     );
     assert_eq!(adapter.list_active_tickets(g1).await?.len(), 1);
-    assert!(adapter.list_active_tickets(g2).await?.is_empty());
+    assert_eq!(adapter.list_active_tickets(g2).await?, Vec::<Ticket>::new());
 
-    // Notes
-    let note = TicketNote::new(1, root.id, g1, staff, "Verified logs", 0, 12_000)?;
-    adapter.add_note(&note).await?;
-    assert_eq!(adapter.list_notes(g1, root.id).await?, vec![note.clone()]);
-    assert!(adapter.list_notes(g2, root.id).await?.is_empty());
-    assert!(!adapter.delete_note(g1, root.id, 1, author).await?);
-    assert!(!adapter.delete_note(g2, root.id, 1, staff).await?);
-    assert!(adapter.delete_note(g1, root.id, 1, staff).await?);
-    assert!(adapter.list_notes(g1, root.id).await?.is_empty());
-
-    // Close ticket -> disappears from active queries
-    root.claim(staff)?;
-    root.close(20_000)?;
-    adapter.update_ticket(&root).await?;
-    let reloaded = adapter.get_ticket(g1, root.id).await?;
-    assert_eq!(
-        reloaded.as_ref().map(|t| t.status),
-        Some(TicketStatus::Closed)
-    );
-    assert_eq!(
-        adapter
-            .find_active_by_author_and_category(g1, author, cat_id)
-            .await?,
-        None
-    );
-    assert!(adapter.list_active_tickets(g1).await?.is_empty());
-    Ok(())
+    assert_ticket_notes_and_close(&adapter, g1, g2, author, staff, cat_id, &mut root).await
 }
 
 #[tokio::test]
@@ -552,6 +574,7 @@ async fn transcript_store_cte_retention_partial_batch_and_isolation()
             turso_path: PathBuf::from(":memory:"),
             supabase_url: None,
             supabase_max_connections: 5,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         },
         Arc::new(TestClock {
             now: Arc::clone(&clock),
@@ -658,6 +681,7 @@ async fn cold_start_pre_open_check_and_supavisor_pool_bounds()
         turso_path: missing_path.clone(),
         supabase_url: Some("postgresql://postgres:pw@127.0.0.1:1/postgres".to_owned()),
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
     let res = DualDbAdapter::hydrate_from_supabase_if_missing_with_pool(
         &cfg,
@@ -676,6 +700,7 @@ async fn cold_start_pre_open_check_and_supavisor_pool_bounds()
         turso_path: missing_path.clone(),
         supabase_url: None,
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
     let local_outcome = DualDbAdapter::hydrate_from_supabase_if_missing(&local_only_cfg).await?;
     assert!(!local_outcome.hydrated);
@@ -697,6 +722,7 @@ async fn persistence_across_reopen_validation_rollback_and_chunked_mark_synced()
         turso_path: db_path.clone(),
         supabase_url: None,
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
 
     let g1 = GuildId::new(901)?;
@@ -714,7 +740,7 @@ async fn persistence_across_reopen_validation_rollback_and_chunked_mark_synced()
         let mut bad_cfg = GuildConfig::new(g1);
         bad_cfg.daily_base_coins = 0;
         assert!(adapter.upsert_guild_config(&bad_cfg).await.is_err());
-        assert!(adapter.fetch_pending(10).await?.is_empty());
+        assert_eq!(adapter.fetch_pending(10).await?, Vec::<OutboxRecord>::new());
 
         let root = Ticket::open_root(root_id, g1, cat_id, None, author, 1, "Root ticket", 1_000)?;
         adapter.create_ticket(&root).await?;
@@ -831,7 +857,7 @@ async fn seed_and_drain_live_pg(
     let key = adapter
         .save_compressed_html(gid, tid, b"live-transcript")
         .await?;
-    assert!(!key.is_empty());
+    assert_ne!(key, "");
 
     let audit = OutboxRecord::new(
         gid,
@@ -845,7 +871,10 @@ async fn seed_and_drain_live_pg(
 
     let outcome = adapter.drain_outbox_once(100).await?;
     assert!(outcome.synced >= 8);
-    assert!(adapter.fetch_pending(100).await?.is_empty());
+    assert_eq!(
+        adapter.fetch_pending(100).await?,
+        Vec::<OutboxRecord>::new()
+    );
 
     let purged = DualDbAdapter::purge_expired_postgres_transcripts(pool, gid, i64::MAX, 10).await?;
     assert_eq!(purged, 1);
@@ -887,6 +916,7 @@ async fn live_supabase_postgres_migrations_drain_retention_and_hydration()
         turso_path: db_path.clone(),
         supabase_url: Some(url),
         supabase_max_connections: MAX_SUPABASE_CONNECTIONS,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
 
     let nanos = std::time::SystemTime::now()
@@ -937,6 +967,7 @@ async fn audit_log_repo_roundtrips_with_outbox_payload_and_isolation()
         turso_path: dir.path.join("audit.db"),
         supabase_url: None,
         supabase_max_connections: 3,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
     let adapter = DualDbAdapter::open(cfg).await?;
 
@@ -1001,5 +1032,109 @@ async fn audit_log_repo_roundtrips_with_outbox_payload_and_isolation()
     assert_eq!(payload["id"], 10);
     assert_eq!(payload["created_at_epoch_ms"], 1_000);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn leaderboard_sql_limit_offset_and_retention_purges_work_with_tombstones()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(TURSO_MIGRATION_0002.contains("quarantined_at_epoch_ms"));
+    let adapter = DualDbAdapter::open_in_memory().await?;
+    let gid = GuildId::new(920)?;
+    let mod_id = UserId::new(500)?;
+
+    for i in 1_u64..=12 {
+        let mut m = MemberEconomy::new(gid, UserId::new(i)?, 1_000);
+        m.xp = i * 100;
+        m.coins = (13 - i) * 50;
+        adapter.upsert_member_economy(&m).await?;
+    }
+
+    let page1 = adapter
+        .list_leaderboard(gid, LeaderboardSort::Xp, 5, 0)
+        .await?;
+    assert_eq!(page1.len(), 5);
+    assert_eq!(page1[0].user_id, UserId::new(12)?);
+    assert_eq!(page1[0].rank, Some(1));
+    assert_eq!(page1[4].rank, Some(5));
+
+    let page2 = adapter
+        .list_leaderboard(gid, LeaderboardSort::Xp, 5, 5)
+        .await?;
+    assert_eq!(page2.len(), 5);
+    assert_eq!(page2[0].user_id, UserId::new(7)?);
+    assert_eq!(page2[0].rank, Some(6));
+
+    // Active old infraction must survive; inactive old infraction must be purged.
+    let active_old = Infraction::issue(
+        InfractionId::new(100)?,
+        gid,
+        UserId::new(1)?,
+        mod_id,
+        InfractionKind::Warn,
+        "still active",
+        None,
+        1_000,
+    )?;
+    let mut inactive_old = Infraction::issue(
+        InfractionId::new(101)?,
+        gid,
+        UserId::new(2)?,
+        mod_id,
+        InfractionKind::Warn,
+        "expired inactive",
+        None,
+        1_000,
+    )?;
+    inactive_old.deactivate(Some(mod_id), 2_000);
+    adapter.record_infraction(&active_old).await?;
+    adapter.record_infraction(&inactive_old).await?;
+
+    let purged_inf = adapter.purge_expired_infractions(5_000, 10).await?;
+    assert_eq!(purged_inf, 1);
+    assert!(
+        adapter
+            .get_infraction(gid, InfractionId::new(100)?)
+            .await?
+            .is_some()
+    );
+    assert!(
+        adapter
+            .get_infraction(gid, InfractionId::new(101)?)
+            .await?
+            .is_none()
+    );
+
+    let old_audit = AuditLogEntry {
+        id: 200,
+        guild_id: gid,
+        kind: "mod.warn".to_owned(),
+        actor_id: Some(mod_id),
+        target_user_id: None,
+        channel_id: None,
+        summary: "old audit".to_owned(),
+        details_json: None,
+        created_at_epoch_ms: 1_000,
+    };
+    let fresh_audit = AuditLogEntry {
+        id: 201,
+        created_at_epoch_ms: 9_000,
+        ..old_audit.clone()
+    };
+    adapter.record_audit_log(&old_audit).await?;
+    adapter.record_audit_log(&fresh_audit).await?;
+
+    let purged_audit = adapter.purge_expired_audit_logs(5_000, 10).await?;
+    assert_eq!(purged_audit, 1);
+    assert_eq!(adapter.list_audit_logs(gid, 10).await?, vec![fresh_audit]);
+    assert_eq!(adapter.quarantined_outbox_count().await?, 0);
+
+    let pending = adapter.fetch_pending(100).await?;
+    assert!(pending.iter().any(|r| {
+        r.entity == OutboxEntity::Infraction && r.op == OutboxOp::Delete && r.entity_id == "101"
+    }));
+    assert!(pending.iter().any(|r| {
+        r.entity == OutboxEntity::AuditLog && r.op == OutboxOp::Delete && r.entity_id == "200"
+    }));
     Ok(())
 }

@@ -13,6 +13,8 @@ pub struct NebulosaCaches {
     pub guild_config: Cache<GuildId, Arc<GuildConfig>>,
     /// Paginated leaderboard cache (`(GuildId, LeaderboardSort, page)` -> `Arc<Vec<LeaderboardEntry>>`).
     pub leaderboard: Cache<(GuildId, LeaderboardSort, u32), Arc<Vec<LeaderboardEntry>>>,
+    /// Companion exact `has_next` pagination flag cached alongside leaderboard pages.
+    leaderboard_has_next: Cache<(GuildId, LeaderboardSort, u32), bool>,
 }
 
 impl Default for NebulosaCaches {
@@ -36,9 +38,16 @@ impl NebulosaCaches {
             .support_invalidation_closures()
             .build();
 
+        let leaderboard_has_next = Cache::builder()
+            .max_capacity(max_leaderboard_pages)
+            .time_to_live(Duration::from_secs(30))
+            .support_invalidation_closures()
+            .build();
+
         Self {
             guild_config,
             leaderboard,
+            leaderboard_has_next,
         }
     }
 
@@ -68,9 +77,32 @@ impl NebulosaCaches {
 
     /// Inserts a leaderboard page under `(key.guild_id, key.sort, key.page)`.
     pub async fn insert_leaderboard(&self, key: LeaderboardKey, entries: Vec<LeaderboardEntry>) {
-        self.leaderboard
-            .insert((key.guild_id, key.sort, key.page), Arc::new(entries))
-            .await;
+        let cache_key = (key.guild_id, key.sort, key.page);
+        self.leaderboard.insert(cache_key, Arc::new(entries)).await;
+        self.leaderboard_has_next.invalidate(&cache_key).await;
+    }
+
+    /// Looks up a cached leaderboard page together with its exact `has_next` pagination flag.
+    pub async fn get_leaderboard_page(
+        &self,
+        key: LeaderboardKey,
+    ) -> Option<(Arc<Vec<LeaderboardEntry>>, bool)> {
+        let cache_key = (key.guild_id, key.sort, key.page);
+        let entries = self.leaderboard.get(&cache_key).await?;
+        let has_next = self.leaderboard_has_next.get(&cache_key).await?;
+        Some((entries, has_next))
+    }
+
+    /// Inserts a leaderboard page and its exact `has_next` pagination flag atomically into L1 cache.
+    pub async fn insert_leaderboard_page(
+        &self,
+        key: LeaderboardKey,
+        entries: Vec<LeaderboardEntry>,
+        has_next: bool,
+    ) {
+        let cache_key = (key.guild_id, key.sort, key.page);
+        self.leaderboard.insert(cache_key, Arc::new(entries)).await;
+        self.leaderboard_has_next.insert(cache_key, has_next).await;
     }
 
     /// Invalidates all cached leaderboard pages and sort modes belonging to `guild_id`.
@@ -81,7 +113,14 @@ impl NebulosaCaches {
         {
             tracing::error!(?err, %guild_id, "failed to invalidate guild leaderboard cache");
         }
+        if let Err(err) = self
+            .leaderboard_has_next
+            .invalidate_entries_if(move |(gid, _, _), _| *gid == guild_id)
+        {
+            tracing::error!(?err, %guild_id, "failed to invalidate guild leaderboard has_next cache");
+        }
         self.leaderboard.run_pending_tasks().await;
+        self.leaderboard_has_next.run_pending_tasks().await;
     }
 }
 

@@ -9,8 +9,8 @@ use nebulosa_app::{
     TranscriptStore,
 };
 use nebulosa_db::{
-    DbConfig, DualDbAdapter, MAX_SUPABASE_CONNECTIONS, POSTGRES_MIGRATION_0001,
-    TURSO_MIGRATION_0001, build_pg_connect_options,
+    DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES, DbConfig, DualDbAdapter, MAX_SUPABASE_CONNECTIONS,
+    POSTGRES_MIGRATION_0001, TURSO_MIGRATION_0001, build_pg_connect_options,
 };
 use nebulosa_domain::{
     CategoryId, CustomFieldDef, CustomFieldStyle, GuildConfig, GuildId, Infraction, InfractionId,
@@ -150,13 +150,19 @@ async fn s4_probe_zero_limits_empty_blobs_boundaries_and_bounds()
     max_u32_econ.daily_streak = u32::MAX;
     adapter.upsert_member_economy(&max_u32_econ).await?;
 
-    assert!(adapter.fetch_pending(0).await?.is_empty());
-    assert!(adapter.list_expired_active(i64::MAX, 0).await?.is_empty());
-    assert!(
+    assert_eq!(
+        adapter.fetch_pending(0).await?,
+        Vec::<nebulosa_domain::OutboxRecord>::new()
+    );
+    assert_eq!(
+        adapter.list_expired_active(i64::MAX, 0).await?,
+        Vec::<Infraction>::new()
+    );
+    assert_eq!(
         adapter
             .list_leaderboard(g_max, LeaderboardSort::Xp, 0, 0)
-            .await?
-            .is_empty()
+            .await?,
+        Vec::<nebulosa_domain::LeaderboardEntry>::new()
     );
     assert_eq!(adapter.purge_expired(g_max, i64::MAX, 0).await?, 0);
     adapter.mark_synced(&[], 1_000).await?;
@@ -197,11 +203,11 @@ async fn s4_probe_zero_limits_empty_blobs_boundaries_and_bounds()
         1_000,
     )?;
     adapter.record_infraction(&timed).await?;
-    assert!(
+    assert_eq!(
         adapter
             .list_infractions(g_max, None, None, Some(1_000))
-            .await?
-            .is_empty()
+            .await?,
+        Vec::<Infraction>::new()
     );
     assert_eq!(
         adapter
@@ -210,7 +216,10 @@ async fn s4_probe_zero_limits_empty_blobs_boundaries_and_bounds()
             .len(),
         1
     );
-    assert!(adapter.list_expired_active(10_999, 10).await?.is_empty());
+    assert_eq!(
+        adapter.list_expired_active(10_999, 10).await?,
+        Vec::<Infraction>::new()
+    );
     assert_eq!(adapter.list_expired_active(11_000, 10).await?.len(), 1);
     Ok(())
 }
@@ -445,6 +454,7 @@ async fn s4_probe_rejected_mutations_preserve_byte_identical_db_and_zero_outbox(
         turso_path: db_path.clone(),
         supabase_url: None,
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
 
     let ids = FixtureIds {
@@ -460,7 +470,7 @@ async fn s4_probe_rejected_mutations_preserve_byte_identical_db_and_zero_outbox(
 
     seed_baseline_state(&cfg, ids).await?;
     let baseline_bytes = snapshot_db_bytes(&db_path)?;
-    assert!(!baseline_bytes.is_empty());
+    assert_ne!(baseline_bytes, Vec::<(String, Vec<u8>)>::new());
 
     {
         let adapter = DualDbAdapter::open(cfg).await?;
@@ -532,6 +542,7 @@ async fn s4_probe_concurrent_interleaved_writes_and_sync_seq_monotonicity()
         turso_path: db_path.clone(),
         supabase_url: None,
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     })
     .await?;
 
@@ -623,6 +634,7 @@ async fn s4_probe_cte_retention_multi_guild_identical_timestamps_and_boundary()
             turso_path: db_path,
             supabase_url: None,
             supabase_max_connections: 5,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         },
         clock.clone(),
     )
@@ -692,6 +704,7 @@ async fn s4_probe_post_hydration_transcript_storage_key_collision()
             turso_path: dir.path.join("orig.db"),
             supabase_url: None,
             supabase_max_connections: 5,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         })
         .await?;
         let g1 = GuildId::new(1)?;
@@ -708,6 +721,7 @@ async fn s4_probe_post_hydration_transcript_storage_key_collision()
             turso_path: db_path.clone(),
             supabase_url: None,
             supabase_max_connections: 5,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         })
         .await?;
         drop(init);
@@ -736,6 +750,7 @@ async fn s4_probe_post_hydration_transcript_storage_key_collision()
         turso_path: db_path,
         supabase_url: None,
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     })
     .await?;
 
@@ -760,6 +775,7 @@ async fn s4_probe_supavisor_options_and_pre_open_directory_invariant()
             turso_path: PathBuf::from(":memory:"),
             supabase_url: None,
             supabase_max_connections: 0,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         }
         .validate()
         .is_err()
@@ -769,6 +785,7 @@ async fn s4_probe_supavisor_options_and_pre_open_directory_invariant()
             turso_path: PathBuf::from(":memory:"),
             supabase_url: None,
             supabase_max_connections: MAX_SUPABASE_CONNECTIONS + 1,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         }
         .validate()
         .is_err()
@@ -793,6 +810,7 @@ async fn s4_probe_supavisor_options_and_pre_open_directory_invariant()
         turso_path: db_path.clone(),
         supabase_url: Some("postgresql://postgres:pw@127.0.0.1:1/postgres".to_owned()),
         supabase_max_connections: 5,
+        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
     };
 
     let err = DualDbAdapter::hydrate_from_supabase_if_missing_with_pool(

@@ -5,6 +5,8 @@ default_locale = "es"
 supabase_max_connections = 5
 outbox_batch_size = 100
 keepalive_interval_secs = 14400
+# Max gzip-compressed HTML transcript size mirrored to Supabase BYTEA (0 = metadata only).
+transcript_sync_max_bytes = 1048576
 
 [render]
 max_concurrent_renders = 2

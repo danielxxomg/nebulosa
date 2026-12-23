@@ -3,7 +3,6 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nebulosa_domain::{
     ActorAuthority, ChannelId, DomainError, GuildConfig, GuildId, Infraction, InfractionId,
@@ -23,14 +22,8 @@ pub const MAX_TIMEOUT_SECS: u64 = 28 * 24 * 3600;
 /// Maximum message deletion history allowed by Discord bans (`7` days in seconds).
 pub const MAX_BAN_DELETE_SECONDS: u32 = 7 * 24 * 3600;
 
-static NEXT_MOD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn next_record_id(now_ms: i64) -> u64 {
-    let ts = u64::try_from(now_ms.max(0)).unwrap_or(0);
-    let capped_ts = ts.min((1_u64 << 43) - 1);
-    let seq = NEXT_MOD_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let low = (seq % 0xF_FFFF) + 1;
-    (capped_ts << 20) | low
+    crate::ids::next_monotonic_id(now_ms)
 }
 
 /// Returns `true` when `reason` matches one of [`validate_moderation_target`]'s
@@ -1260,7 +1253,7 @@ fn normalize_optional_reason<'a>(reason: Option<&'a str>, fallback: &'a str) -> 
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
-    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use nebulosa_domain::{
@@ -2029,7 +2022,7 @@ mod tests {
         let esc4 = w4.escalated.ok_or("expected ban escalation")?;
         assert_eq!(esc4.escalation, WarnEscalation::Ban);
         assert!(esc4.infraction.active);
-        assert!(!h.audit_repo.entries()?.is_empty());
+        assert_ne!(h.audit_repo.entries()?, Vec::<AuditLogEntry>::new());
         Ok(())
     }
 
@@ -2055,7 +2048,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(h.gateway.calls()?.is_empty());
+        assert_eq!(h.gateway.calls()?, Vec::<String>::new());
 
         h.clear_timeline()?;
         h.gateway.set_fail_ban(target.user_id, true)?;
@@ -2073,11 +2066,9 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, InfractionKind::Tempban);
         assert!(!rows[0].active);
-        assert!(
-            h.mod_repo
-                .list_expired_active(i64::MAX, 10)
-                .await?
-                .is_empty()
+        assert_eq!(
+            h.mod_repo.list_expired_active(i64::MAX, 10).await?,
+            Vec::<Infraction>::new()
         );
 
         h.clear_timeline()?;

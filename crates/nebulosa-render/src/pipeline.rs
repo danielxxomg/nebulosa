@@ -14,7 +14,7 @@ use crate::templates::{CARD_HEIGHT, CARD_WIDTH};
 use crate::{RenderError, font_family_for_locale};
 
 const ANIMATION_DURATION_MS: u32 = 1200;
-const ANIMATION_FPS: u32 = 10;
+pub(crate) const DEFAULT_ANIMATION_FPS: u32 = 10;
 const ANIMATION_WEBP_QUALITY: u8 = 82;
 const ANIMATION_WEBP_SPEED: u8 = 2;
 
@@ -47,7 +47,7 @@ pub(crate) fn build_render_options<'a>(
         .build()
 }
 
-/// Renders `node` into a streaming Animated WebP byte buffer (`10 fps`, `1200ms` loop).
+/// Renders `node` into a streaming Animated WebP byte buffer (`1200ms` loop at `fps`).
 ///
 /// # Errors
 ///
@@ -58,6 +58,7 @@ pub(crate) fn render_animated_webp_sync(
     stylesheet: &Arc<StyleSheet>,
     locale: Locale,
     node: takumi::prelude::Node,
+    fps: u32,
 ) -> Result<Vec<u8>, RenderError> {
     let options = build_render_options(fonts, images, stylesheet, locale, node);
     let scenes = [SequentialScene::builder()
@@ -73,7 +74,7 @@ pub(crate) fn render_animated_webp_sync(
     );
 
     let mut out = Vec::with_capacity(64 * 1024);
-    write_animation(&scenes, ANIMATION_FPS, format, &mut out)
+    write_animation(&scenes, fps, format, &mut out)
         .map_err(|err| RenderError::Takumi(err.to_string()))?;
     Ok(out)
 }

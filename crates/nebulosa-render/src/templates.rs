@@ -408,8 +408,9 @@ pub(crate) fn build_card_node(
             xp,
             rank,
             coins,
+            base_xp,
         } => build_rank_node(
-            locale, translator, &brand, username, *level, *xp, *rank, *coins,
+            locale, translator, &brand, username, *level, *xp, *rank, *coins, *base_xp,
         ),
         CardKind::Banana {
             username,
@@ -504,9 +505,10 @@ fn build_rank_node(
     xp: u64,
     rank: Option<u32>,
     coins: u64,
+    base_xp: u64,
 ) -> Result<Node, RenderError> {
     let safe_user = sanitize_display_text(username, MAX_USERNAME_CHARS);
-    let progress_pct = xp_progress_percent(level, xp);
+    let progress_pct = xp_progress_percent(level, xp, base_xp);
 
     let (headline, subtitle, badge) = if let Some(position) = rank {
         let mut args = FluentArgs::new();
@@ -697,7 +699,7 @@ fn sanitize_card_copy(text: &str) -> String {
     text.replace("**", "").replace('\u{FE0F}', "")
 }
 
-/// Computes visual level progress in `8.0..=100.0` percent using domain curve (`base_xp = 100`).
-fn xp_progress_percent(level: u32, xp: u64) -> f32 {
-    nebulosa_domain::xp_progress_percent(level, xp, 100)
+/// Computes visual level progress in `8.0..=100.0` percent using the guild's `base_xp`.
+fn xp_progress_percent(level: u32, xp: u64, base_xp: u64) -> f32 {
+    nebulosa_domain::xp_progress_percent(level, xp, base_xp)
 }

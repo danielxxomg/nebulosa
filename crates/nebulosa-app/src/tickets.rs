@@ -3,7 +3,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::io::{Read as _, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
@@ -22,17 +21,13 @@ use crate::{
 };
 
 const MAX_TRANSCRIPT_FETCH_LIMIT: u16 = 500;
+/// Maximum decompressed HTML transcript size accepted (`16 MiB`) to guard against gzip bombs.
+pub const MAX_DECOMPRESSED_HTML_BYTES: u64 = 16 * 1024 * 1024;
 const MS_PER_DAY: i64 = 86_400_000;
 const DUPLICATE_ACTIVE_PREFIX: &str = "duplicate active ticket #";
 
-static NEXT_TICKET_REC_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn next_record_id(now_ms: i64) -> u64 {
-    let ts = u64::try_from(now_ms.max(0)).unwrap_or(0);
-    let capped_ts = ts.min((1_u64 << 43) - 1);
-    let seq = NEXT_TICKET_REC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let low = (seq % 0xF_FFFF) + 1;
-    (capped_ts << 20) | low
+    crate::ids::next_monotonic_id(now_ms)
 }
 
 /// Parses a duplicate-active validation error formatted by [`TicketService::open_root_ticket`].
@@ -2120,18 +2115,26 @@ pub fn compress_html_gzip(html: &str) -> Result<Vec<u8>, AppError> {
         .map_err(|err| AppError::Storage(format!("transcript gzip finish failed: {err}")))
 }
 
-/// Decompresses gzip-compressed HTML transcript bytes back into UTF-8 HTML.
+/// Decompresses gzip-compressed HTML transcript bytes back into UTF-8 HTML,
+/// enforcing [`MAX_DECOMPRESSED_HTML_BYTES`] against gzip bombs.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Storage`] if decompression or UTF-8 decoding fails.
+/// Returns [`AppError::Storage`] if decompression exceeds the cap or UTF-8 decoding fails.
 pub fn decompress_html_gzip(bytes: &[u8]) -> Result<String, AppError> {
-    let mut decoder = GzDecoder::new(bytes);
-    let mut html = String::new();
+    let decoder = GzDecoder::new(bytes);
+    let mut buf = Vec::new();
     decoder
-        .read_to_string(&mut html)
+        .take(MAX_DECOMPRESSED_HTML_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
         .map_err(|err| AppError::Storage(format!("transcript gzip read failed: {err}")))?;
-    Ok(html)
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_DECOMPRESSED_HTML_BYTES {
+        return Err(AppError::Storage(format!(
+            "transcript gzip payload exceeds maximum decompressed size ({MAX_DECOMPRESSED_HTML_BYTES} bytes)"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| AppError::Storage(format!("transcript UTF-8 decode failed: {err}")))
 }
 
 fn format_utc_timestamp(epoch_ms: i64) -> String {
@@ -2161,7 +2164,6 @@ fn format_utc_timestamp(epoch_ms: i64) -> String {
 mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::future::Future;
-    use std::io::Read as _;
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::task::{Context, Poll, Waker};
@@ -3573,6 +3575,18 @@ mod tests {
             );
             Ok::<_, Box<dyn std::error::Error>>(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn decompress_html_gzip_rejects_oversized_payload() -> Result<(), AppError> {
+        let len = usize::try_from(MAX_DECOMPRESSED_HTML_BYTES)
+            .unwrap_or(16 * 1024 * 1024)
+            .saturating_add(1_024);
+        let bomb = "a".repeat(len);
+        let compressed = compress_html_gzip(&bomb)?;
+        let res = decompress_html_gzip(&compressed);
+        assert!(matches!(res, Err(AppError::Storage(_))));
         Ok(())
     }
 }

@@ -21,15 +21,19 @@ use tokio::sync::Semaphore;
 
 use crate::assets::load_assets_from_dir;
 use crate::pipeline::{
-    render_animated_webp_sync, render_static_png_sync, uncovered_characters_for_node,
-    uncovered_characters_for_plain_text,
+    DEFAULT_ANIMATION_FPS, render_animated_webp_sync, render_static_png_sync,
+    uncovered_characters_for_node, uncovered_characters_for_plain_text,
 };
 use crate::templates::{build_card_node, build_card_stylesheet};
 
 pub use templates::{CARD_HEIGHT, CARD_WIDTH, sanitize_display_text};
 
-/// Default maximum wait time for an animation render permit before falling back to PNG.
+/// Default maximum wait time for an animation render permit before failing back to text-only V2.
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Minimum supported animated WebP framerate.
+pub const MIN_ANIMATION_FPS: u32 = 1;
+/// Maximum supported animated WebP framerate.
+pub const MAX_ANIMATION_FPS: u32 = 30;
 
 /// Rendering adapter failures.
 #[derive(Debug, Error)]
@@ -87,6 +91,7 @@ pub fn font_family_for_locale(locale: Locale) -> FontFamily {
 pub struct CardRenderer {
     permits: Arc<Semaphore>,
     acquire_timeout: Duration,
+    animation_fps: u32,
     fonts: Arc<Fonts>,
     images: Arc<HashMap<Arc<str>, ImageSource>>,
     stylesheet: Arc<StyleSheet>,
@@ -98,6 +103,7 @@ impl fmt::Debug for CardRenderer {
         f.debug_struct("CardRenderer")
             .field("available_permits", &self.permits.available_permits())
             .field("acquire_timeout", &self.acquire_timeout)
+            .field("animation_fps", &self.animation_fps)
             .field("loaded_images", &self.images.len())
             .finish_non_exhaustive()
     }
@@ -118,6 +124,7 @@ impl CardRenderer {
         Ok(Self {
             permits: Arc::new(Semaphore::new(max_concurrent_renders)),
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
+            animation_fps: DEFAULT_ANIMATION_FPS,
             fonts: Arc::new(Fonts::default()),
             images: Arc::new(HashMap::new()),
             stylesheet: build_card_stylesheet()?,
@@ -144,6 +151,7 @@ impl CardRenderer {
         Ok(Self {
             permits: Arc::new(Semaphore::new(max_concurrent_renders)),
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
+            animation_fps: DEFAULT_ANIMATION_FPS,
             fonts: loaded.fonts,
             images: loaded.images,
             stylesheet: build_card_stylesheet()?,
@@ -151,11 +159,30 @@ impl CardRenderer {
         })
     }
 
-    /// Overrides the timeout used when waiting for an animation render permit.
+    /// Overrides the timeout used when waiting for a render permit.
     #[must_use]
     pub const fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
         self.acquire_timeout = timeout;
         self
+    }
+
+    /// Overrides the animated WebP framerate (clamped to `1..=30` fps, default `10`).
+    #[must_use]
+    pub const fn with_animation_fps(mut self, fps: u32) -> Self {
+        self.animation_fps = if fps < MIN_ANIMATION_FPS {
+            MIN_ANIMATION_FPS
+        } else if fps > MAX_ANIMATION_FPS {
+            MAX_ANIMATION_FPS
+        } else {
+            fps
+        };
+        self
+    }
+
+    /// Returns the configured animated WebP framerate.
+    #[must_use]
+    pub const fn animation_fps(&self) -> u32 {
+        self.animation_fps
     }
 
     /// Returns the number of currently available render permits.
@@ -226,9 +253,10 @@ impl CardRenderer {
         let images = Arc::clone(&self.images);
         let stylesheet = Arc::clone(&self.stylesheet);
         let locale = request.locale;
+        let fps = self.animation_fps;
 
         tokio::task::spawn_blocking(move || {
-            render_animated_webp_sync(&fonts, &images, &stylesheet, locale, node)
+            render_animated_webp_sync(&fonts, &images, &stylesheet, locale, node, fps)
         })
         .await
         .map_err(|err| RenderError::TaskJoin(err.to_string()))?
@@ -283,51 +311,57 @@ impl CardRenderPort for CardRenderer {
         request: CardRenderRequest,
     ) -> BoxFuture<'_, Result<RenderedCard, AppError>> {
         Box::pin(async move {
-            match tokio::time::timeout(
+            let _permit = match tokio::time::timeout(
                 self.acquire_timeout,
                 Arc::clone(&self.permits).acquire_owned(),
             )
             .await
             {
-                Ok(Ok(_permit)) => match self.render_animated_webp(&request).await {
-                    Ok(bytes) => {
-                        return Ok(RenderedCard {
-                            bytes,
-                            format: CardFormat::AnimatedWebp,
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            guild_id = %request.guild_id,
-                            locale = %request.locale,
-                            error = %err,
-                            "animated WebP card render failed; falling back to static PNG"
-                        );
-                    }
-                },
+                Ok(Ok(permit)) => permit,
                 Ok(Err(err)) => {
                     tracing::warn!(
                         guild_id = %request.guild_id,
                         locale = %request.locale,
                         error = %err,
-                        "render semaphore closed; falling back to static PNG"
+                        "render semaphore closed; rejecting render so caller falls back to text-only V2"
                     );
+                    return Err(AppError::Render(format!("render semaphore closed: {err}")));
                 }
                 Err(_) => {
                     tracing::warn!(
                         guild_id = %request.guild_id,
                         locale = %request.locale,
                         timeout_ms = self.acquire_timeout.as_millis(),
-                        "render semaphore saturated; falling back to static PNG"
+                        "render semaphore saturated; rejecting render so caller falls back to text-only V2"
                     );
+                    return Err(AppError::Render(format!(
+                        "render semaphore saturated after {}ms",
+                        self.acquire_timeout.as_millis()
+                    )));
+                }
+            };
+
+            // Hold `_permit` across both animated WebP and static PNG fallback so
+            // `spawn_blocking` rasterization never exceeds the bounded concurrency limit.
+            match self.render_animated_webp(&request).await {
+                Ok(bytes) => Ok(RenderedCard {
+                    bytes,
+                    format: CardFormat::AnimatedWebp,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        guild_id = %request.guild_id,
+                        locale = %request.locale,
+                        error = %err,
+                        "animated WebP card render failed; falling back to guarded static PNG"
+                    );
+                    let png_bytes = self.render_static_png(&request).await?;
+                    Ok(RenderedCard {
+                        bytes: png_bytes,
+                        format: CardFormat::Png,
+                    })
                 }
             }
-
-            let png_bytes = self.render_static_png(&request).await?;
-            Ok(RenderedCard {
-                bytes: png_bytes,
-                format: CardFormat::Png,
-            })
         })
     }
 }
@@ -344,6 +378,10 @@ mod tests {
 
         let renderer = CardRenderer::new(2)?;
         assert_eq!(renderer.available_permits(), 2);
+        assert_eq!(renderer.animation_fps(), 10);
+        assert_eq!(renderer.clone().with_animation_fps(0).animation_fps(), 1);
+        assert_eq!(renderer.clone().with_animation_fps(24).animation_fps(), 24);
+        assert_eq!(renderer.clone().with_animation_fps(90).animation_fps(), 30);
         assert!(<CardRenderer as RendererPort>::supports_animated_webp(
             &renderer
         ));

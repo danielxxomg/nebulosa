@@ -1,6 +1,7 @@
 //! Guild configuration use-case service with L1 cache read-through and RBAC enforcement.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use nebulosa_domain::{
     ActorAuthority, ChannelId, DomainError, GuildConfig, GuildId, LevelRoleMode, LevelRoleTier,
@@ -35,12 +36,15 @@ pub struct UpdateXpConfigInput {
     pub level_role: Option<(u32, RoleId, bool)>,
 }
 
+type GuildLockMap = Arc<StdMutex<HashMap<GuildId, Arc<tokio::sync::Mutex<()>>>>>;
+
 /// Application service managing guild configuration persistence, L1 caching,
 /// and domain [`authorize_setup`] enforcement.
 #[derive(Clone)]
 pub struct GuildConfigService {
     repo: Arc<dyn GuildConfigRepo>,
     caches: NebulosaCaches,
+    guild_locks: GuildLockMap,
 }
 
 impl std::fmt::Debug for GuildConfigService {
@@ -55,7 +59,25 @@ impl GuildConfigService {
     /// Creates a new [`GuildConfigService`] backed by `repo` and `caches`.
     #[must_use]
     pub fn new(repo: Arc<dyn GuildConfigRepo>, caches: NebulosaCaches) -> Self {
-        Self { repo, caches }
+        Self {
+            repo,
+            caches,
+            guild_locks: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    fn guild_lock(&self, guild_id: GuildId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .guild_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() > 256 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            map.entry(guild_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Returns a reference to the underlying L1 caches.
@@ -121,6 +143,8 @@ impl GuildConfigService {
         actor: &ActorAuthority,
         config: GuildConfig,
     ) -> Result<GuildConfig, AppError> {
+        let lock = self.guild_lock(config.guild_id);
+        let _guard = lock.lock().await;
         let existing = self.get_or_default(config.guild_id).await?;
         authorize_setup(actor, existing.setup_policy)?;
         config.validate()?;
@@ -131,7 +155,7 @@ impl GuildConfigService {
     }
 
     /// Atomically loads, authorizes, mutates, validates, persists, and refreshes
-    /// L1 cache for `guild_id`.
+    /// L1 cache for `guild_id` serialized by a per-guild async lock.
     ///
     /// # Errors
     ///
@@ -146,6 +170,8 @@ impl GuildConfigService {
     where
         F: FnOnce(&mut GuildConfig) -> Result<(), DomainError>,
     {
+        let lock = self.guild_lock(guild_id);
+        let _guard = lock.lock().await;
         let mut config = self.get_or_default(guild_id).await?;
         authorize_setup(actor, config.setup_policy)?;
         mutate(&mut config)?;
@@ -153,7 +179,8 @@ impl GuildConfigService {
     }
 
     /// Atomically loads, authorizes against `key` ([`authorize_permission`]), mutates,
-    /// validates, persists, and refreshes L1 cache for `guild_id`.
+    /// validates, persists, and refreshes L1 cache for `guild_id` serialized by a
+    /// per-guild async lock.
     ///
     /// # Errors
     ///
@@ -169,6 +196,8 @@ impl GuildConfigService {
     where
         F: FnOnce(&mut GuildConfig) -> Result<(), DomainError>,
     {
+        let lock = self.guild_lock(guild_id);
+        let _guard = lock.lock().await;
         let mut config = self.get_or_default(guild_id).await?;
         authorize_permission(
             actor,
@@ -865,6 +894,39 @@ mod tests {
             ));
             Ok::<_, AppError>(())
         })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_serialize_per_guild_without_lost_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = Arc::new(MockGuildConfigRepo::default());
+        let caches = NebulosaCaches::new(16, 16);
+        let svc = GuildConfigService::new(repo, caches);
+        let gid = GuildId::new(905)?;
+        let admin = make_actor(10, false, true, false)?;
+
+        let svc_a = svc.clone();
+        let svc_b = svc.clone();
+        let admin_a = admin.clone();
+        let admin_b = admin.clone();
+
+        let (res_a, res_b) = tokio::join!(
+            svc_a.update_authorized(&admin_a, gid, |cfg| {
+                cfg.welcome.enabled = true;
+                Ok(())
+            }),
+            svc_b.update_authorized(&admin_b, gid, |cfg| {
+                cfg.goodbye.enabled = true;
+                Ok(())
+            }),
+        );
+        res_a?;
+        res_b?;
+
+        let final_cfg = svc.get_or_default(gid).await?;
+        assert!(final_cfg.welcome.enabled);
+        assert!(final_cfg.goodbye.enabled);
         Ok(())
     }
 }

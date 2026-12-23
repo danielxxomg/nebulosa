@@ -788,7 +788,7 @@ mod tests {
 
         // Empty query returns active commands first and respects limit <= 25.
         let initial = catalog.search("", Locale::En, 25);
-        assert!(!initial.is_empty());
+        assert_ne!(initial, Vec::<&'static HelpEntry>::new());
         assert!(initial[0].availability.is_active());
 
         // Case-insensitive command & alias matching.

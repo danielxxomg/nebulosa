@@ -7,6 +7,7 @@ pub mod economy_fun;
 pub mod greetings;
 pub mod help;
 pub mod i18n;
+pub mod ids;
 pub mod moderation;
 pub mod ports;
 pub mod tickets;
@@ -20,6 +21,7 @@ pub use config_service::GuildConfigService;
 pub use fluent::{FluentArgs, FluentValue};
 pub use help::{CommandAvailability, HelpCatalog, HelpEntry, HelpModule, LocalizedText};
 pub use i18n::{Translator, build_fluent_bundle};
+pub use ids::next_monotonic_id;
 pub use ports::{
     ArchivedAttachment, ArchivedMessage, AuditLogEntry, AuditLogRepo, BoxFuture, CardDeliveryPort,
     CardFormat, CardKind, CardRenderPort, CardRenderRequest, ClockPort, CreateTicketChannelParams,
