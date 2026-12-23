@@ -952,7 +952,7 @@ The Atlas 3D view includes the unmodified minified build of
 License. It is embedded in the analysis page and runs only when Atlas 3D is
 opened. The complete license is preserved in
 `modules/code-analysis/overlay/vendor/THREE-LICENSE.txt` in the packaged Skill.</metadata>
-        <title id="archify-diagram-title">NebulosaBotRust — Dual-DB Sync &amp; Cold-Start Hydration</title>
+        <title id="archify-diagram-title">Nebulosa — Dual-DB Sync &amp; Cold-Start Hydration</title>
         <desc id="archify-diagram-description">Un diagrama de flujo de datos generado por Archify.</desc>
         <!-- Definitions -->
         <defs>

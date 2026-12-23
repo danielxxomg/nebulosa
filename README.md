@@ -11,21 +11,21 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-9B5DE5.svg" alt="AGPL-3.0-only License" /></a>
-  <img src="https://img.shields.io/badge/rust-edition%202024%20%7C%201.94%2B-A855F7.svg" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/rust-MSRV%201.94%20%7C%20toolchain%201.100.1-A855F7.svg" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/twilight-0.18%20Components%20V2-00E5FF.svg" alt="Twilight 0.18" />
   <img src="https://img.shields.io/badge/locales-es%20%7C%20en%20%7C%20ja%20%7C%20zh--CN-FF2E97.svg" alt="Locales" />
 </p>
 
 ---
 
-Nebulosa is a multi-guild Discord community engine designed from the ground up with **cosmic-tech personality**, **sub-millisecond local reads**, and **strict Hexagonal Architecture**. It pairs an interactive visual surface (Components V2 + streaming animated WebP cards) with zero-ceremony operator ergonomics built for both local development and **Pterodactyl Rust eggs**.
+Nebulosa (`danielxxomg/nebulosa`) is a multi-guild Discord community engine designed from the ground up with **cosmic-tech personality**, **sub-millisecond local reads**, and **strict Hexagonal Architecture**. It prioritizes **plug-and-play setup, minimal RAM, and idiomatic Rust** (the retired Python predecessor serves only as historical context), pairing an interactive visual surface (Components V2 + streaming animated WebP cards) with zero-ceremony operator ergonomics built for both local development and **Pterodactyl Rust eggs**.
 
 ## Highlights
 
 - **Operator Comfort First (`nebulosa` CLI):** Guided `nebulosa setup` interactive wizard, preflight `nebulosa doctor` diagnostics (Discord, Turso, Supabase, fonts, and `.ftl` glyph parity), and graceful `nebulosa run` signal handling (`SIGINT` / `SIGTERM`).
 - **Native Components V2 UI (`twilight 0.18`):** Zero legacy message embeds or stale `custom_id` fallbacks—uses `Container`, `Section`, `MediaGallery`, `TextDisplay`, `Separator`, `Label` modals, and `FileDisplay` attachments across `/setup`, `/doctor`, `/info`, `/help`, `/greeting`, `/mod`, `/ticket`, `/economy`, and `/fun`.
-- **Animated Card Engine (`takumi 2.22`):** Streams animated WebP cards (`write_animation`) with static PNG fallback inside bounded `spawn_blocking` + `Semaphore` permits for low-RAM containers. Loads disk fonts (`Inter`, `NotoSansJP`, `NotoSansSC`, and `Twemoji.Mozilla` `COLRv0`) and dynamically orders font stacks per locale (`ja` vs `zh-CN`).
-- **Local-First Dual-DB (`turso 0.8` + `sqlx 0.9`):** Embedded local Turso SQLite serves sub-millisecond reads/writes as the authoritative primary. Every mutation writes atomically to `sync_outbox` in the same local transaction and drains asynchronously via idempotent `sync_seq` upserts to Supabase Postgres (`:6543` Supavisor transaction mode with `statement_cache_capacity(0)`), with cold-start hydration when the local `.db` file is missing.
+- **Animated Card Engine (`takumi 2.23`):** Streams animated WebP cards (`write_animation`) with `Semaphore`-bounded static PNG fallback inside `spawn_blocking` permits for low-RAM containers. Loads disk fonts (`Inter`, `NotoSansJP`, `NotoSansSC`, and `Twemoji.Mozilla` `COLRv0`) and dynamically orders font stacks per locale (`ja` vs `zh-CN`).
+- **Local-First Dual-DB (`turso 0.8` + `sqlx 0.9`):** Embedded local Turso SQLite serves sub-millisecond reads/writes as the authoritative primary. Every mutation writes atomically to `sync_outbox` in the same local transaction and drains asynchronously with per-row isolation and idempotent `sync_seq` upserts to Supabase Postgres (`:6543` Supavisor transaction mode with `statement_cache_capacity(0)`). Ticket transcript `html_gzip` archives are read from Turso during outbox drain and mirrored to Supabase `BYTEA` up to the configurable byte cap (not duplicated in `sync_outbox`), with cold-start hydration when the local `.db` file is missing.
 - **100% 4-Locale Parity (`fluent 0.17`):** Spanish (`es`), English (`en`), Japanese (`ja`), and Simplified Chinese (`zh-CN`) with `set_use_isolating(false)` and automated `takumi::uncovered_characters()` glyph audits in tests.
 
 ---
@@ -46,7 +46,7 @@ flowchart TB
 
     subgraph Driven["Secondary / Driven Adapters"]
         DB["nebulosa-db\nTurso Local Primary + Outbox + Supabase sqlx"]
-        REND["nebulosa-render\nTakumi 2.22 Animated WebP / PNG + Fonts"]
+        REND["nebulosa-render\nTakumi 2.23 Animated WebP / PNG + Fonts"]
     end
 
     GW --> APP
@@ -105,10 +105,21 @@ sequenceDiagram
 
 ```mermaid
 erDiagram
+    schema_migrations {
+        bigint version PK
+        text name
+        bigint applied_at_epoch_ms
+    }
     guild_configs {
         bigint guild_id PK
         text locale
         jsonb config_json
+        bigint sync_seq
+        bigint updated_at_epoch_ms
+    }
+    ticket_sequences {
+        bigint guild_id PK
+        bigint last_seq
         bigint sync_seq
         bigint updated_at_epoch_ms
     }
@@ -118,6 +129,7 @@ erDiagram
         text name
         integer position
         jsonb custom_fields_json
+        bigint sync_seq
     }
     tickets {
         bigint guild_id PK
@@ -128,6 +140,7 @@ erDiagram
         bigint parent_ticket_id
         text status
         bigint sequence_number
+        bigint sync_seq
     }
     ticket_notes {
         bigint guild_id PK
@@ -135,6 +148,7 @@ erDiagram
         bigint id PK
         bigint author_id
         text content
+        bigint sync_seq
     }
     ticket_transcripts {
         bigint id PK
@@ -143,6 +157,7 @@ erDiagram
         text storage_key
         bytea html_gzip
         bigint byte_len
+        bigint sync_seq
     }
     infractions {
         bigint guild_id PK
@@ -152,6 +167,7 @@ erDiagram
         text kind
         boolean active
         bigint expires_at_epoch_ms
+        bigint sync_seq
     }
     member_economy {
         bigint guild_id PK
@@ -160,14 +176,27 @@ erDiagram
         bigint xp
         bigint level
         bigint daily_streak
+        bigint sync_seq
     }
     audit_logs {
         bigint guild_id PK
         bigint id PK
         jsonb payload_json
         bigint created_at_epoch_ms
+        bigint sync_seq
+    }
+    sync_outbox {
+        bigint seq PK
+        bigint guild_id
+        text entity_type
+        text entity_id
+        text op
+        text payload_json
+        bigint created_at_epoch_ms
+        bigint synced_at_epoch_ms
     }
 
+    guild_configs ||--o| ticket_sequences : sequences
     guild_configs ||--o{ ticket_categories : configures
     ticket_categories ||--o{ tickets : categorizes
     tickets ||--o{ ticket_notes : stores
@@ -175,7 +204,10 @@ erDiagram
     guild_configs ||--o{ infractions : governs
     guild_configs ||--o{ member_economy : tracks
     guild_configs ||--o{ audit_logs : emits
+    guild_configs ||--o{ sync_outbox : queues_local
 ```
+
+> `sync_outbox` lives exclusively on the local Turso primary and drains asynchronously to Supabase Postgres (mirrored domain tables plus `schema_migrations`). Ticket transcript `html_gzip` blobs are read directly from Turso `ticket_transcripts` during drain up to `transcript_sync_max_bytes` rather than duplicated inside `sync_outbox`.
 
 ---
 
@@ -200,7 +232,7 @@ erDiagram
 
 ### Prerequisites
 
-- **Rust toolchain:** 1.94+ (`edition = "2024"`, pinned in [`rust-toolchain.toml`](rust-toolchain.toml))
+- **Rust toolchain:** MSRV `1.94` (`edition = "2024"` in `Cargo.toml`); CI and Docker build pin **`1.100.1`** in [`rust-toolchain.toml`](rust-toolchain.toml)
 - **Native build dependencies:** `gcc`, `libc6-dev`, `pkg-config` (required by `takumi`'s `libwebp-sys` encoder)
 - **Assets:** Included under [`Nebulosa-Assets`](Nebulosa-Assets/ASSETS_MANIFEST.md)
 

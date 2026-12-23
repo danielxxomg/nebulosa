@@ -11,10 +11,15 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   check-and-build:
     name: Format, Clippy, Test & Release Build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -25,7 +30,8 @@ jobs:
       - name: Install native build dependencies (libwebp-sys)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libc6-dev pkg-config
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev pkg-config
+          sudo rm -rf /var/lib/apt/lists/*
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -37,13 +43,55 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Audit uncovered glyphs across locales and cards
-        run: cargo test -p nebulosa-render --test render_cards audits_uncovered_characters
+        run: cargo test -p nebulosa-render --test render_cards audits_uncovered_characters --locked -- --nocapture
 
       - name: Build release binary
         run: cargo build --release --locked --bin nebulosa
+
+  cargo-deny:
+    name: Supply-Chain & License Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  docker-smoke:
+    name: Docker Build & Offline Doctor Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build -t nebulosa:ci .
+
+      - name: Verify non-root runtime user
+        run: |
+          uid="$(docker run --rm --entrypoint id nebulosa:ci -u)"
+          test "$uid" != "0"
+
+      - name: Run offline nebulosa doctor --strict
+        run: |
+          docker run --rm \
+            -e DISCORD_TOKEN=ci-offline-smoke-placeholder \
+            -e DISCORD_APPLICATION_ID=123456789012345678 \
+            -e "SUPABASE_DATABASE_URL=postgresql://postgres:offline@pooler.invalid:6543/postgres?sslmode=require" \
+            nebulosa:ci doctor --strict
