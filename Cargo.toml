@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
-repository = "https://github.com/danielxxomg/NebulosaBotRust"
+repository = "https://github.com/danielxxomg/NebulosaBot"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -26,6 +26,12 @@ codegen-units = 1
 strip = "symbols"
 opt-level = 3
 panic = "abort"
+
+[profile.dev.package.turso]
+opt-level = 1
+
+[profile.dev.package.takumi]
+opt-level = 1
 
 [workspace.dependencies]
 nebulosa-domain = { path = "crates/nebulosa-domain" }
