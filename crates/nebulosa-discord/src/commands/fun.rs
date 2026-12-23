@@ -25,7 +25,8 @@ use twilight_util::builder::message::{ContainerBuilder, SeparatorBuilder, TextDi
 
 use crate::commands::setup::tr;
 use crate::components::{
-    NEBULOSA_ACCENT_COLOR, build_v2_card_attachment_components, truncate_chars, v2_channel_response,
+    NEBULOSA_ACCENT_COLOR, build_v2_card_attachment_components, no_allowed_mentions,
+    truncate_chars, v2_channel_response,
 };
 use crate::{BotDependencies, DiscordError};
 
@@ -222,6 +223,7 @@ fn build_banana_response(outcome: &BananaOutcome) -> Result<InteractionResponse,
         let attachment = Attachment::from_bytes(filename.to_owned(), card.bytes.clone(), 1);
         return Ok(ChannelMessageBuilder::new()
             .flags(MessageFlags::IS_COMPONENTS_V2)
+            .allowed_mentions(no_allowed_mentions())
             .components(components)
             .attachments([attachment])
             .build());
@@ -246,8 +248,40 @@ fn build_banana_response(outcome: &BananaOutcome) -> Result<InteractionResponse,
     v2_channel_response(vec![Component::Container(container)], false)
 }
 
+/// Escapes Discord Markdown metacharacters, collapses newlines/control characters,
+/// and neutralizes mention triggers (`@everyone`, `@here`, `<@user>`, `<@&role>`).
+#[must_use]
+pub fn escape_markdown_and_mentions(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        match ch {
+            '@' => {
+                out.push('@');
+                out.push('\u{200B}');
+            }
+            '\\' | '`' | '*' | '_' | '~' | '|' | '>' | '<' | '[' | ']' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.trim().to_owned()
+}
+
 fn build_8ball_response(outcome: &EightBallOutcome) -> Result<InteractionResponse, DiscordError> {
-    let prompt_quote = format!("> {}", truncate_chars(&outcome.question, 500));
+    let clipped = truncate_chars(&outcome.question, 400);
+    let safe_question = escape_markdown_and_mentions(&clipped);
+    let prompt_quote = format!("> {}", truncate_chars(&safe_question, 1_900));
     let container = ContainerBuilder::new()
         .accent_color(Some(NEBULOSA_ACCENT_COLOR))
         .component(TextDisplayBuilder::new(prompt_quote).build())

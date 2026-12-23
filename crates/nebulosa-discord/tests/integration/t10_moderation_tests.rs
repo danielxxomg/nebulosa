@@ -1123,7 +1123,10 @@ async fn tempban_rollback_and_unban_ordering_preserve_consistency()
             .await
             .is_err()
     );
-    assert!(t.db.list_expired_active(i64::MAX, 10).await?.is_empty());
+    assert_eq!(
+        t.db.list_expired_active(i64::MAX, 10).await?,
+        Vec::<Infraction>::new()
+    );
 
     t.ports.set_fail_ban(UserId::new(4)?, false)?;
     let tb_json = assert_valid_v2(
@@ -1323,5 +1326,107 @@ async fn expiry_reaper_task_unbans_expired_tempban_and_shuts_down()
     assert!(!tb_after.active);
     assert!(!mute_after.active);
     assert_eq!(t.ports.unban_count.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_cache_moderation_hierarchy_fails_closed_and_verifies_via_rest()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nebulosa_discord::TwilightRestAdapter;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let t = build_test_deps()?;
+    let cache = seed_cache();
+    let gid = GuildId::new(100)?;
+    let mut cfg = GuildConfig::new(gid);
+    cfg.locale = Locale::En;
+    cfg.moderator_role_id = Some(RoleId::new(102)?);
+    t.db.upsert_guild_config(&cfg).await?;
+
+    // Target 777 is neither cached nor in resolved.members -> no REST configured => fail closed.
+    let uncached_resolved = resolved_user_entry(make_user(777, "Ghost", false), None);
+    let (warn_ix, warn_cmd) = make_mod_interaction(
+        2,
+        vec![102],
+        "warn",
+        vec![user_opt("user", 777), str_opt("reason", "test")],
+        Some(uncached_resolved.clone()),
+    );
+    assert!(
+        handle_interaction(&warn_ix, &warn_cmd, &cache, &t.deps)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        t.db.list_infractions(gid, None, None, None).await?,
+        Vec::<Infraction>::new()
+    );
+
+    // REST returns 500 -> still fails closed.
+    let fail_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v10/guilds/100/members/777"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&fail_server)
+        .await;
+    let fail_http = Arc::new(
+        twilight_http::Client::builder()
+            .token("Bot test".to_owned())
+            .proxy(
+                fail_server.uri().trim_start_matches("http://").to_owned(),
+                true,
+            )
+            .ratelimiter(None)
+            .build(),
+    );
+    let fail_deps = t
+        .deps
+        .clone()
+        .with_rest(Arc::new(TwilightRestAdapter::new(fail_http)));
+    assert!(
+        handle_interaction(&warn_ix, &warn_cmd, &cache, &fail_deps)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        t.db.list_infractions(gid, None, None, None).await?,
+        Vec::<Infraction>::new()
+    );
+
+    // REST resolves higher-role member (role 103, pos 25 >= mod pos 20) -> blocked cleanly.
+    let ok_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v10/guilds/100/members/777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "deaf": false,
+            "mute": false,
+            "flags": 0,
+            "roles": ["103"],
+            "joined_at": "2026-01-01T00:00:00.000000+00:00",
+            "user": { "id": "777", "username": "SeniorMod", "discriminator": "0", "bot": false }
+        })))
+        .mount(&ok_server)
+        .await;
+    let ok_http = Arc::new(
+        twilight_http::Client::builder()
+            .token("Bot test".to_owned())
+            .proxy(
+                ok_server.uri().trim_start_matches("http://").to_owned(),
+                true,
+            )
+            .ratelimiter(None)
+            .build(),
+    );
+    let ok_deps = t
+        .deps
+        .with_rest(Arc::new(TwilightRestAdapter::new(ok_http)));
+    let resp = handle_interaction(&warn_ix, &warn_cmd, &cache, &ok_deps).await?;
+    let json = assert_valid_v2(&resp, true)?;
+    assert!(json.contains("Cannot moderate"));
+    assert_eq!(
+        t.db.list_infractions(gid, None, None, None).await?,
+        Vec::<Infraction>::new()
+    );
     Ok(())
 }

@@ -5,7 +5,7 @@ use nebulosa_domain::Locale;
 use twilight_model::channel::message::component::{
     MediaGallery, MediaGalleryItem, SeparatorSpacingSize, UnfurledMediaItem,
 };
-use twilight_model::channel::message::{Component, MessageFlags};
+use twilight_model::channel::message::{AllowedMentions, Component, MessageFlags};
 use twilight_model::http::interaction::InteractionResponse;
 use twilight_util::builder::interaction_response::{ChannelMessageBuilder, UpdateMessageBuilder};
 use twilight_util::builder::message::{
@@ -26,6 +26,18 @@ pub const NEBULOSA_SUCCESS_ACCENT_COLOR: u32 = 0x0022_C55E;
 pub const NEBULOSA_WARN_ACCENT_COLOR: u32 = 0x00F5_9E0B;
 /// Error crimson accent (`#EF4444`).
 pub const NEBULOSA_ERROR_ACCENT_COLOR: u32 = 0x00EF_4444;
+
+/// Returns an [`AllowedMentions`] disallowing all `@everyone`, `@here`, role, user,
+/// and replied-user pings by default.
+#[must_use]
+pub const fn no_allowed_mentions() -> AllowedMentions {
+    AllowedMentions {
+        parse: Vec::new(),
+        replied_user: false,
+        roles: Vec::new(),
+        users: Vec::new(),
+    }
+}
 
 /// Validates all root components against `twilight_validate::component::component_v2`
 /// and verifies total recursive component count stays within `COMPONENT_V2_COUNT` (`40`).
@@ -223,6 +235,7 @@ pub fn v2_channel_response(
     };
     Ok(ChannelMessageBuilder::new()
         .flags(flags)
+        .allowed_mentions(no_allowed_mentions())
         .components(components)
         .build())
 }
@@ -237,6 +250,7 @@ pub fn v2_update_response(components: Vec<Component>) -> Result<InteractionRespo
     validate_v2_components(&components)?;
     Ok(UpdateMessageBuilder::new()
         .flags(MessageFlags::IS_COMPONENTS_V2)
+        .allowed_mentions(no_allowed_mentions())
         .components(components)
         .build())
 }
@@ -289,6 +303,7 @@ mod tests {
             data.flags,
             Some(MessageFlags::EPHEMERAL | MessageFlags::IS_COMPONENTS_V2)
         );
+        assert_eq!(data.allowed_mentions, Some(no_allowed_mentions()));
         let stale_components = data.components.as_ref().ok_or("missing components")?;
         validate_v2_components(stale_components)?;
         let stale_json = serde_json::to_string(stale_components)?;

@@ -32,6 +32,10 @@ pub use rbac::{
 };
 
 /// Installs the `ring` crypto provider for `rustls` once at process startup.
+#[expect(
+    deprecated,
+    reason = "ring kept in Sprint 1 to avoid aws-lc-rs CMake build overhead; revisit in P2"
+)]
 pub fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -146,7 +150,7 @@ mod tests {
             .await
             .err()
             .map_or_else(String::new, |e| e.to_string());
-        assert!(!err.is_empty());
+        assert_ne!(err, "");
         assert!(!err.contains(secret));
         Ok(())
     }

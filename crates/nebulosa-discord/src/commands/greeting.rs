@@ -32,7 +32,7 @@ use twilight_util::builder::message::{ContainerBuilder, SeparatorBuilder, TextDi
 use crate::commands::setup::{resolve_guild_name, tr};
 use crate::components::{
     NEBULOSA_ACCENT_COLOR, NEBULOSA_SUCCESS_ACCENT_COLOR, build_v2_card_attachment_components,
-    truncate_chars, v2_channel_response, validate_v2_components,
+    no_allowed_mentions, truncate_chars, v2_channel_response, validate_v2_components,
 };
 use crate::rbac::extract_actor_authority;
 use crate::{BotDependencies, DiscordError};
@@ -416,6 +416,7 @@ fn build_preview_response(
         let attachment = Attachment::from_bytes(filename.to_owned(), card.bytes.clone(), 1);
         Ok(ChannelMessageBuilder::new()
             .flags(MessageFlags::EPHEMERAL | MessageFlags::IS_COMPONENTS_V2)
+            .allowed_mentions(no_allowed_mentions())
             .components(components)
             .attachments([attachment])
             .build())

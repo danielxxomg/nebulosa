@@ -2,13 +2,13 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nebulosa_app::greetings::GreetingQueue;
 use nebulosa_app::{ClockPort as _, SystemClock};
-use nebulosa_domain::{ChannelId, GuildId};
-use tokio::sync::watch;
+use nebulosa_domain::{ChannelId, GuildId, UserId};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
 use twilight_gateway::queue::InMemoryQueue;
@@ -17,6 +17,7 @@ use twilight_gateway::{
 };
 use twilight_http::Client as HttpClient;
 use twilight_model::application::command::Command;
+use twilight_model::gateway::payload::incoming::GuildDelete;
 use twilight_model::id::Id;
 use twilight_model::id::marker::{ApplicationMarker, GuildMarker};
 
@@ -29,10 +30,14 @@ use crate::commands::greeting::{
     MemberGreetingEvent, build_greeting_service, dispatch_member_greeting,
 };
 use crate::commands::{dispatch_interaction, economy, moderation, registered_commands, ticket};
+use crate::components::no_allowed_mentions;
 use crate::{BotDependencies, DiscordError, DiscordRuntimeConfig, TwilightRestAdapter};
 
 const SHARD_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const INFLIGHT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+const MAX_CONCURRENT_CRITICAL_EVENTS: usize = 128;
+const MAX_CONCURRENT_AUDIT_EVENTS: usize = 64;
 
 /// Minimal gateway intents required by Nebulosa across core, welcome, moderation,
 /// tickets, XP, and voice audit modules.
@@ -137,6 +142,27 @@ pub async fn clear_guild_commands(
     Ok(cleared)
 }
 
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Clears tracked voice state entries when a guild is removed or becomes unavailable.
+pub async fn handle_guild_delete(ev: &GuildDelete, tracker: &VoiceStateTracker) {
+    if let Ok(guild_id) = GuildId::new(ev.id.get()) {
+        tracker.clear_guild(guild_id).await;
+    }
+}
+
 /// Production multi-shard Discord bot runtime managing Gateway shards, minimal cache,
 /// REST client, and clean command synchronization.
 #[derive(Clone)]
@@ -148,6 +174,12 @@ pub struct DiscordBot {
     voice_tracker: Arc<VoiceStateTracker>,
     greeting_queue: Option<GreetingQueue>,
     purged_legacy_guild_commands: Arc<AtomicBool>,
+    critical_permits: Arc<Semaphore>,
+    audit_permits: Arc<Semaphore>,
+    in_flight_tasks: Arc<AtomicUsize>,
+    in_flight_notify: Arc<Notify>,
+    dropped_critical_events: Arc<AtomicU64>,
+    dropped_audit_events: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for DiscordBot {
@@ -164,8 +196,16 @@ impl DiscordBot {
     /// [`TwilightRestAdapter`] ports when not explicitly injected by tests.
     #[must_use]
     pub fn new(config: DiscordRuntimeConfig, mut deps: BotDependencies) -> Self {
-        let http = Arc::new(HttpClient::new(config.token.clone()));
+        let http = Arc::new(
+            HttpClient::builder()
+                .token(config.token.clone())
+                .default_allowed_mentions(no_allowed_mentions())
+                .build(),
+        );
         let rest = Arc::new(TwilightRestAdapter::new(Arc::clone(&http)));
+        if let Ok(bot_uid) = UserId::new(config.application_id.get()) {
+            rest.set_bot_user_id(bot_uid);
+        }
         if deps.gateway.is_none() {
             deps.gateway = Some(Arc::clone(&rest) as Arc<dyn nebulosa_app::DiscordGatewayPort>);
         }
@@ -173,7 +213,11 @@ impl DiscordBot {
             deps.card_delivery = Some(Arc::clone(&rest) as Arc<dyn nebulosa_app::CardDeliveryPort>);
         }
         if deps.channel_admin.is_none() {
-            deps.channel_admin = Some(rest as Arc<dyn nebulosa_app::TicketChannelPort>);
+            deps.channel_admin =
+                Some(Arc::clone(&rest) as Arc<dyn nebulosa_app::TicketChannelPort>);
+        }
+        if deps.rest.is_none() {
+            deps.rest = Some(rest);
         }
         Self {
             config,
@@ -183,6 +227,12 @@ impl DiscordBot {
             voice_tracker: Arc::new(VoiceStateTracker::new()),
             greeting_queue: None,
             purged_legacy_guild_commands: Arc::new(AtomicBool::new(false)),
+            critical_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CRITICAL_EVENTS)),
+            audit_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIT_EVENTS)),
+            in_flight_tasks: Arc::new(AtomicUsize::new(0)),
+            in_flight_notify: Arc::new(Notify::new()),
+            dropped_critical_events: Arc::new(AtomicU64::new(0)),
+            dropped_audit_events: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -274,10 +324,71 @@ impl DiscordBot {
                 tracing::warn!(error = %err, "shard task exited with join error");
             }
         }
+        wait_for_in_flight_drain(
+            &self.in_flight_tasks,
+            &self.in_flight_notify,
+            INFLIGHT_DRAIN_TIMEOUT,
+        )
+        .await;
         drop(self.greeting_queue.take());
         let _ = expiry_handle.await;
         let _ = ticket_maint_handle.await;
         Ok(())
+    }
+}
+
+fn spawn_bounded<F>(bot: &DiscordBot, is_critical: bool, label: &'static str, fut: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (semaphore, dropped_counter) = if is_critical {
+        (&bot.critical_permits, &bot.dropped_critical_events)
+    } else {
+        (&bot.audit_permits, &bot.dropped_audit_events)
+    };
+    let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() else {
+        let dropped = dropped_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped <= 10 || dropped.is_multiple_of(50) {
+            tracing::warn!(
+                event = label,
+                critical = is_critical,
+                dropped_total = dropped,
+                "gateway event dropped: concurrency limit saturated"
+            );
+        }
+        return false;
+    };
+
+    bot.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
+    let guard = InFlightGuard {
+        counter: Arc::clone(&bot.in_flight_tasks),
+        notify: Arc::clone(&bot.in_flight_notify),
+        _permit: permit,
+    };
+    tokio::spawn(async move {
+        let _guard = guard;
+        fut.await;
+    });
+    true
+}
+
+async fn wait_for_in_flight_drain(counter: &AtomicUsize, notify: &Notify, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, async {
+        loop {
+            let notified = notify.notified();
+            if counter.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await;
+    let remaining = counter.load(Ordering::Acquire);
+    if remaining > 0 {
+        tracing::warn!(
+            remaining,
+            "gateway shutdown timed out with in-flight event tasks remaining"
+        );
     }
 }
 
@@ -341,6 +452,11 @@ fn handle_gateway_event(
 ) {
     match event {
         Event::Ready(ready) => {
+            if let Some(rest) = &bot.deps.rest
+                && let Ok(bot_uid) = UserId::new(ready.user.id.get())
+            {
+                rest.set_bot_user_id(bot_uid);
+            }
             tracing::info!(
                 shard = shard_number,
                 shards = shard_total,
@@ -350,9 +466,15 @@ fn handle_gateway_event(
             );
             spawn_legacy_guild_command_cleanup(bot, app_id, &ready);
         }
+        Event::GuildDelete(ev) => {
+            let tracker = Arc::clone(&bot.voice_tracker);
+            let _ = spawn_bounded(bot, false, "guild_delete", async move {
+                handle_guild_delete(&ev, &tracker).await;
+            });
+        }
         Event::InteractionCreate(ix) => {
             let bot_clone = bot.clone();
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, true, "interaction_create", async move {
                 let interaction = ix.0;
                 let ix_id = interaction.id;
                 let ix_token = interaction.token.clone();
@@ -377,7 +499,7 @@ fn handle_gateway_event(
         }
         Event::MemberAdd(ev) => {
             let bot_clone = bot.clone();
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, true, "member_add", async move {
                 if let Err(err) = dispatch_member_greeting(
                     MemberGreetingEvent::Add(&ev),
                     &bot_clone.cache,
@@ -392,7 +514,7 @@ fn handle_gateway_event(
         }
         Event::MemberRemove(ev) => {
             let bot_clone = bot.clone();
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, true, "member_remove", async move {
                 if let Err(err) = dispatch_member_greeting(
                     MemberGreetingEvent::Remove(&ev),
                     &bot_clone.cache,
@@ -407,12 +529,12 @@ fn handle_gateway_event(
         }
         Event::MessageCreate(msg) => {
             if msg.guild_id.is_some() && !msg.author.bot {
-                spawn_message_create_handler(bot.clone(), msg);
+                spawn_message_create_handler(bot, msg);
             }
         }
         Event::VoiceStateUpdate(ev) => {
             let bot_clone = bot.clone();
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "voice_state_update", async move {
                 if let Err(err) =
                     handle_voice_state_update(&ev, &bot_clone.voice_tracker, &bot_clone.deps).await
                 {
@@ -425,10 +547,11 @@ fn handle_gateway_event(
 }
 
 fn spawn_message_create_handler(
-    bot_clone: DiscordBot,
+    bot: &DiscordBot,
     msg: Box<twilight_model::gateway::payload::incoming::MessageCreate>,
 ) {
-    tokio::spawn(async move {
+    let bot_clone = bot.clone();
+    let _ = spawn_bounded(bot, true, "message_create", async move {
         if let Err(err) = economy::handle_message_xp(&msg, &bot_clone.cache, &bot_clone.deps).await
         {
             tracing::warn!(error = %err, "passive message XP handler failed");
@@ -464,7 +587,7 @@ fn spawn_legacy_guild_command_cleanup(
 
     let http = Arc::clone(&bot.http);
     let guild_ids: Vec<Id<GuildMarker>> = ready.guilds.iter().map(|g| g.id).collect();
-    tokio::spawn(async move {
+    let _ = spawn_bounded(bot, false, "legacy_command_cleanup", async move {
         match clear_guild_commands(&http, app_id, &guild_ids).await {
             Ok(cleared) => tracing::info!(
                 cleared_guilds = cleared,
@@ -482,57 +605,57 @@ fn spawn_audit_gateway_event(event: Event, bot: &DiscordBot) {
     let deps = bot.deps.clone();
     match event {
         Event::ChannelCreate(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "channel_create", async move {
                 let _ = handle_channel_audit_event(ChannelAuditEvent::Create(&ev), &deps).await;
             });
         }
         Event::ChannelUpdate(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "channel_update", async move {
                 let _ = handle_channel_audit_event(ChannelAuditEvent::Update(&ev), &deps).await;
             });
         }
         Event::ChannelDelete(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "channel_delete", async move {
                 let _ = handle_channel_audit_event(ChannelAuditEvent::Delete(&ev), &deps).await;
             });
         }
         Event::RoleCreate(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "role_create", async move {
                 let _ = handle_role_audit_event(RoleAuditEvent::Create(&ev), &deps).await;
             });
         }
         Event::RoleUpdate(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "role_update", async move {
                 let _ = handle_role_audit_event(RoleAuditEvent::Update(&ev), &deps).await;
             });
         }
         Event::RoleDelete(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "role_delete", async move {
                 let _ = handle_role_audit_event(RoleAuditEvent::Delete(&ev), &deps).await;
             });
         }
         Event::BanAdd(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "ban_add", async move {
                 let _ = handle_ban_audit_event(BanAuditEvent::Add(&ev), &deps).await;
             });
         }
         Event::BanRemove(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "ban_remove", async move {
                 let _ = handle_ban_audit_event(BanAuditEvent::Remove(&ev), &deps).await;
             });
         }
         Event::MessageUpdate(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "message_update", async move {
                 let _ = handle_message_audit_event(MessageAuditEvent::Update(&ev), &deps).await;
             });
         }
         Event::MessageDelete(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "message_delete", async move {
                 let _ = handle_message_audit_event(MessageAuditEvent::Delete(&ev), &deps).await;
             });
         }
         Event::MessageDeleteBulk(ev) => {
-            tokio::spawn(async move {
+            let _ = spawn_bounded(bot, false, "message_delete_bulk", async move {
                 let _ = handle_message_audit_event(MessageAuditEvent::DeleteBulk(&ev), &deps).await;
             });
         }
@@ -632,5 +755,61 @@ mod tests {
             clear_guild_commands(&http, Id::new(111), &[Id::new(222), Id::new(333)]).await?;
         assert_eq!(cleared, 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn guild_delete_clears_only_target_guild_voice_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tracker = VoiceStateTracker::new();
+        let g1 = GuildId::new(100)?;
+        let g2 = GuildId::new(200)?;
+        let u1 = UserId::new(10)?;
+        let c1 = ChannelId::new(501)?;
+        let c2 = ChannelId::new(502)?;
+
+        let _ = tracker.apply_update(g1, u1, Some(c1)).await;
+        let _ = tracker.apply_update(g2, u1, Some(c2)).await;
+
+        handle_guild_delete(
+            &GuildDelete {
+                id: Id::new(100),
+                unavailable: None,
+            },
+            &tracker,
+        )
+        .await;
+
+        assert_eq!(tracker.current_channel(g1, u1).await, None);
+        assert_eq!(tracker.current_channel(g2, u1).await, Some(c2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_event_spawner_enforces_cap_and_drains_cleanly() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&sem).try_acquire_owned();
+        assert!(permit.is_ok());
+        assert!(Arc::clone(&sem).try_acquire_owned().is_err());
+
+        counter.store(1, Ordering::Release);
+        let guard = InFlightGuard {
+            counter: Arc::clone(&counter),
+            notify: Arc::clone(&notify),
+            _permit: match permit {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let drain_counter = Arc::clone(&counter);
+        let drain_notify = Arc::clone(&notify);
+        let drain_task = tokio::spawn(async move {
+            wait_for_in_flight_drain(&drain_counter, &drain_notify, Duration::from_secs(2)).await;
+        });
+        drop(guard);
+        let _ = drain_task.await;
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert!(sem.try_acquire_owned().is_ok());
     }
 }
