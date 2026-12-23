@@ -1,5 +1,6 @@
-FROM rust:1.96.1-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libc6-dev \
@@ -16,6 +17,7 @@ RUN cargo build --release --locked --bin nebulosa
 
 FROM debian:bookworm-slim AS runtime
 
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
@@ -24,9 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /home/container
 COPY --from=builder /build/target/release/nebulosa /usr/local/bin/nebulosa
-COPY Nebulosa-Assets /home/container/Nebulosa-Assets
+COPY --chown=container:container Nebulosa-Assets/assets/fonts/ /home/container/Nebulosa-Assets/assets/fonts/
+COPY --chown=container:container Nebulosa-Assets/assets/images/banana/*.webp /home/container/Nebulosa-Assets/assets/images/banana/
+COPY --chown=container:container Nebulosa-Assets/logo/Nebulosa-4x4-512.webp /home/container/Nebulosa-Assets/logo/Nebulosa-4x4-512.webp
 
-RUN mkdir -p /home/container/data && chown -R container:container /home/container
+RUN mkdir -p /home/container/data && chown container:container /home/container/data
 
 USER container
 ENV NEBULOSA_ASSETS_DIR=/home/container/Nebulosa-Assets \

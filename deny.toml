@@ -1,0 +1,53 @@
+# cargo-deny configuration (v2 schema)
+# Run with: cargo deny check
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is a non-optional transitive dependency of turso_core 0.8.4 (and 0.9.0-pre.10); Nebulosa does not depend on chrono directly. Track upstream turso migration to jiff/time." },
+]
+
+[licenses]
+# All licenses denied by default unless explicitly listed below.
+# Compatible with workspace license: AGPL-3.0-only.
+confidence-threshold = 0.8
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "IJG",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "0BSD",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
