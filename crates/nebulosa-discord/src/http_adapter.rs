@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use nebulosa_app::{
     AppError, ArchivedAttachment, ArchivedMessage, BoxFuture, CardDeliveryPort, CardFormat,
@@ -103,6 +104,23 @@ impl TwilightRestAdapter {
     ///
     /// Returns [`AppError::Discord`] if REST lookups fail or role positions cannot be resolved.
     pub async fn fetch_member_hierarchy(
+        &self,
+        guild_id: Id<GuildMarker>,
+        user_id: Id<UserMarker>,
+        cached_owner_id: Option<Id<UserMarker>>,
+        cache: &DefaultInMemoryCache,
+    ) -> Result<Option<MemberHierarchySnapshot>, AppError> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.fetch_member_hierarchy_inner(guild_id, user_id, cached_owner_id, cache),
+        )
+        .await
+        .map_err(|_| {
+            AppError::Discord("timed out verifying member hierarchy via Discord REST".to_owned())
+        })?
+    }
+
+    async fn fetch_member_hierarchy_inner(
         &self,
         guild_id: Id<GuildMarker>,
         user_id: Id<UserMarker>,

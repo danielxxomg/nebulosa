@@ -303,24 +303,48 @@ fn spawn_retention_worker(
                     let inf_cutoff = now_ms.saturating_sub(i64::from(infraction_days).saturating_mul(MS_PER_DAY));
                     let audit_cutoff = now_ms.saturating_sub(i64::from(audit_log_days).saturating_mul(MS_PER_DAY));
 
-                    match db.purge_expired_infractions(inf_cutoff, RETENTION_BATCH_LIMIT).await {
-                        Ok(purged) if purged > 0 => {
-                            tracing::info!(purged, days = infraction_days, "purged expired inactive infractions");
+                    let mut total_inf = 0_u64;
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::warn!(error = %err, "expired infraction retention sweep failed");
+                        match db.purge_expired_infractions(inf_cutoff, RETENTION_BATCH_LIMIT).await {
+                            Ok(purged) => {
+                                total_inf += purged;
+                                if purged < u64::from(RETENTION_BATCH_LIMIT) {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "expired infraction retention sweep failed");
+                                break;
+                            }
                         }
                     }
+                    if total_inf > 0 {
+                        tracing::info!(purged = total_inf, days = infraction_days, "purged expired inactive infractions");
+                    }
 
-                    match db.purge_expired_audit_logs(audit_cutoff, RETENTION_BATCH_LIMIT).await {
-                        Ok(purged) if purged > 0 => {
-                            tracing::info!(purged, days = audit_log_days, "purged expired audit logs");
+                    let mut total_audit = 0_u64;
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::warn!(error = %err, "expired audit log retention sweep failed");
+                        match db.purge_expired_audit_logs(audit_cutoff, RETENTION_BATCH_LIMIT).await {
+                            Ok(purged) => {
+                                total_audit += purged;
+                                if purged < u64::from(RETENTION_BATCH_LIMIT) {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "expired audit log retention sweep failed");
+                                break;
+                            }
                         }
+                    }
+                    if total_audit > 0 {
+                        tracing::info!(purged = total_audit, days = audit_log_days, "purged expired audit logs");
                     }
                 }
             }

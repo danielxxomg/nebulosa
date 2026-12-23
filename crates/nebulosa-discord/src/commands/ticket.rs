@@ -871,6 +871,52 @@ pub fn build_ticket_staff_bar_components(
     Ok(components)
 }
 
+/// Builds the immutable V2 intake summary posted when a ticket opens (never overwritten by
+/// staff-bar status updates, so descriptions and custom answers remain intact).
+///
+/// # Errors
+///
+/// Returns [`DiscordError::Validation`] if V2 component limits fail.
+pub fn build_ticket_intake_components(
+    outcome: &OpenTicketOutcome,
+    locale: Locale,
+    translator: &Translator,
+) -> Result<Vec<Component>, DiscordError> {
+    let seq = format!("{:04}", outcome.ticket.sequence_number);
+    let mut args = FluentArgs::new();
+    args.set("ticket", seq.as_str());
+    args.set("category", outcome.category.name.as_str());
+    let heading = tr(
+        translator,
+        locale,
+        "ticket-opened",
+        Some(&args),
+        &format!(
+            "Ticket **#{seq}** created under **{}**. Please describe your issue clearly.",
+            outcome.category.name
+        ),
+    );
+    let mut body = format_staff_bar_body(&outcome.ticket, Some(&outcome.category.name));
+    for (label, val) in &outcome.custom_answers {
+        let _ = write!(body, "\n• **{label}:** {}", truncate_chars(val, 400));
+    }
+    let container = ContainerBuilder::new()
+        .accent_color(Some(NEBULOSA_ACCENT_COLOR))
+        .component(
+            TextDisplayBuilder::new(truncate_chars(
+                &format!("## Ticket #{seq}\n{heading}"),
+                2_000,
+            ))
+            .build(),
+        )
+        .component(TextDisplayBuilder::new(truncate_chars(&body, 2_000)).build())
+        .build();
+
+    let components = vec![Component::Container(container)];
+    validate_v2_components(&components)?;
+    Ok(components)
+}
+
 /// Builds the Components V2 message posted when a ticket or subticket channel is created,
 /// combining the localized welcome header, custom intake answers, and the 5-button staff bar.
 ///
@@ -1959,10 +2005,38 @@ async fn notify_new_ticket_channel(
     locale: Locale,
 ) {
     if let Some(rest) = &deps.rest {
-        match build_opened_ticket_components(outcome, locale, &deps.translator) {
-            Ok(components) => {
+        // Post intake summary and staff bar as separate messages so Claim/Unclaim/Close/Reopen
+        // updates never overwrite submitted description or custom answers.
+        match build_ticket_intake_components(outcome, locale, &deps.translator) {
+            Ok(intake_components) => {
                 if let Err(err) = rest
-                    .send_v2_components(outcome.channel_id, &components)
+                    .send_v2_components(outcome.channel_id, &intake_components)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        channel_id = %outcome.channel_id,
+                        "failed posting intake summary into newly opened ticket channel"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    channel_id = %outcome.channel_id,
+                    "failed building intake summary for newly opened ticket channel"
+                );
+            }
+        }
+        match build_ticket_staff_bar_components(
+            &outcome.ticket,
+            Some(&outcome.category.name),
+            locale,
+            &deps.translator,
+        ) {
+            Ok(bar_components) => {
+                if let Err(err) = rest
+                    .send_v2_components(outcome.channel_id, &bar_components)
                     .await
                 {
                     tracing::warn!(

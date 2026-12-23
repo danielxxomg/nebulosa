@@ -23,14 +23,15 @@ use twilight_model::id::marker::{ApplicationMarker, GuildMarker};
 
 use crate::audit_pipeline::{
     BanAuditEvent, ChannelAuditEvent, MessageAuditEvent, RoleAuditEvent, VoiceStateTracker,
-    handle_ban_audit_event, handle_channel_audit_event, handle_message_audit_event,
-    handle_role_audit_event, handle_voice_state_update,
+    VoiceTransition, handle_ban_audit_event, handle_channel_audit_event,
+    handle_message_audit_event, handle_role_audit_event, record_voice_transition_audit,
 };
 use crate::commands::greeting::{
     MemberGreetingEvent, build_greeting_service, dispatch_member_greeting,
 };
 use crate::commands::{dispatch_interaction, economy, moderation, registered_commands, ticket};
 use crate::components::no_allowed_mentions;
+use crate::error::build_ephemeral_error_response;
 use crate::{BotDependencies, DiscordError, DiscordRuntimeConfig, TwilightRestAdapter};
 
 const SHARD_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -417,7 +418,7 @@ async fn run_shard_loop(
                 match item {
                     Some(Ok(event)) => {
                         bot.cache.update(&event);
-                        handle_gateway_event(event, &bot, app_id, shard_total, shard_id.number());
+                        handle_gateway_event(event, &bot, app_id, shard_total, shard_id.number()).await;
                     }
                     Some(Err(err)) => {
                         tracing::warn!(shard = shard_id.number(), error = %err, "gateway shard receive error");
@@ -443,7 +444,7 @@ async fn run_shard_loop(
     tracing::info!(shard = shard_id.number(), "gateway shard shut down cleanly");
 }
 
-fn handle_gateway_event(
+async fn handle_gateway_event(
     event: Event,
     bot: &DiscordBot,
     app_id: Id<ApplicationMarker>,
@@ -467,35 +468,12 @@ fn handle_gateway_event(
             spawn_legacy_guild_command_cleanup(bot, app_id, &ready);
         }
         Event::GuildDelete(ev) => {
-            let tracker = Arc::clone(&bot.voice_tracker);
-            let _ = spawn_bounded(bot, false, "guild_delete", async move {
-                handle_guild_delete(&ev, &tracker).await;
-            });
+            // Update in-memory voice tracker inline so shard order is preserved
+            // against subsequent VoiceStateUpdate events.
+            handle_guild_delete(&ev, &bot.voice_tracker).await;
         }
         Event::InteractionCreate(ix) => {
-            let bot_clone = bot.clone();
-            let _ = spawn_bounded(bot, true, "interaction_create", async move {
-                let interaction = ix.0;
-                let ix_id = interaction.id;
-                let ix_token = interaction.token.clone();
-                let response = dispatch_interaction(
-                    &interaction,
-                    &bot_clone.cache,
-                    &bot_clone.deps,
-                    bot_clone.config.default_locale,
-                    shard_total,
-                )
-                .await;
-
-                if let Err(err) = bot_clone
-                    .http
-                    .interaction(app_id)
-                    .create_response(ix_id, &ix_token, &response)
-                    .await
-                {
-                    tracing::error!(error = %err, interaction_id = %ix_id, "failed sending interaction response");
-                }
-            });
+            spawn_interaction_handler(bot, app_id, shard_total, ix);
         }
         Event::MemberAdd(ev) => {
             let bot_clone = bot.clone();
@@ -533,16 +511,84 @@ fn handle_gateway_event(
             }
         }
         Event::VoiceStateUpdate(ev) => {
-            let bot_clone = bot.clone();
-            let _ = spawn_bounded(bot, false, "voice_state_update", async move {
-                if let Err(err) =
-                    handle_voice_state_update(&ev, &bot_clone.voice_tracker, &bot_clone.deps).await
-                {
-                    tracing::warn!(error = %err, "voice state audit handler failed");
+            if let Some(tw_guild_id) = ev.guild_id
+                && let (Ok(guild_id), Ok(user_id)) = (
+                    GuildId::new(tw_guild_id.get()),
+                    UserId::new(ev.user_id.get()),
+                )
+            {
+                let new_channel = ev.channel_id.and_then(|id| ChannelId::new(id.get()).ok());
+                // Apply tracker update inline in shard order before spawning optional audit delivery.
+                let transition = bot
+                    .voice_tracker
+                    .apply_update(guild_id, user_id, new_channel)
+                    .await;
+                if !matches!(transition, VoiceTransition::Unchanged) {
+                    let deps = bot.deps.clone();
+                    let _ = spawn_bounded(bot, false, "voice_state_audit", async move {
+                        if let Err(err) =
+                            record_voice_transition_audit(guild_id, user_id, transition, &deps)
+                                .await
+                        {
+                            tracing::warn!(error = %err, "voice state audit handler failed");
+                        }
+                    });
                 }
-            });
+            }
         }
         other => spawn_audit_gateway_event(other, bot),
+    }
+}
+
+fn spawn_interaction_handler(
+    bot: &DiscordBot,
+    app_id: Id<ApplicationMarker>,
+    shard_total: u32,
+    ix: Box<twilight_model::gateway::payload::incoming::InteractionCreate>,
+) {
+    let bot_clone = bot.clone();
+    let ix_id = ix.0.id;
+    let ix_token = ix.0.token.clone();
+    let admitted = spawn_bounded(bot, true, "interaction_create", async move {
+        let interaction = ix.0;
+        let ix_id = interaction.id;
+        let ix_token = interaction.token.clone();
+        let response = dispatch_interaction(
+            &interaction,
+            &bot_clone.cache,
+            &bot_clone.deps,
+            bot_clone.config.default_locale,
+            shard_total,
+        )
+        .await;
+
+        if let Err(err) = bot_clone
+            .http
+            .interaction(app_id)
+            .create_response(ix_id, &ix_token, &response)
+            .await
+        {
+            tracing::error!(error = %err, interaction_id = %ix_id, "failed sending interaction response");
+        }
+    });
+    if !admitted {
+        let http = Arc::clone(&bot.http);
+        let busy_response = build_ephemeral_error_response(
+            &DiscordError::Validation(
+                "Nebulosa is temporarily busy. Please retry in a moment.".to_owned(),
+            ),
+            bot.config.default_locale,
+            &bot.deps.translator,
+        );
+        tokio::spawn(async move {
+            if let Err(err) = http
+                .interaction(app_id)
+                .create_response(ix_id, &ix_token, &busy_response)
+                .await
+            {
+                tracing::warn!(error = %err, interaction_id = %ix_id, "failed sending busy fallback interaction response");
+            }
+        });
     }
 }
 
@@ -550,23 +596,31 @@ fn spawn_message_create_handler(
     bot: &DiscordBot,
     msg: Box<twilight_model::gateway::payload::incoming::MessageCreate>,
 ) {
+    // Keep ticket inactivity updates on the reliable critical pool, independent of
+    // sheddable passive XP work.
+    if let Some(tw_gid) = msg.guild_id
+        && let (Ok(gid), Ok(cid)) = (
+            GuildId::new(tw_gid.get()),
+            ChannelId::new(msg.channel_id.get()),
+        )
+    {
+        let deps = bot.deps.clone();
+        let _ = spawn_bounded(bot, true, "ticket_touch_activity", async move {
+            if let Ok(svc) = ticket::build_ticket_service(&deps)
+                && let Err(err) = svc
+                    .touch_activity(gid, cid, SystemClock.now_epoch_ms())
+                    .await
+            {
+                tracing::warn!(error = %err, "ticket touch_activity failed");
+            }
+        });
+    }
+
     let bot_clone = bot.clone();
-    let _ = spawn_bounded(bot, true, "message_create", async move {
+    let _ = spawn_bounded(bot, false, "message_xp", async move {
         if let Err(err) = economy::handle_message_xp(&msg, &bot_clone.cache, &bot_clone.deps).await
         {
             tracing::warn!(error = %err, "passive message XP handler failed");
-        }
-        if let Some(tw_gid) = msg.guild_id
-            && let (Ok(gid), Ok(cid), Ok(svc)) = (
-                GuildId::new(tw_gid.get()),
-                ChannelId::new(msg.channel_id.get()),
-                ticket::build_ticket_service(&bot_clone.deps),
-            )
-            && let Err(err) = svc
-                .touch_activity(gid, cid, SystemClock.now_epoch_ms())
-                .await
-        {
-            tracing::warn!(error = %err, "ticket touch_activity failed");
         }
     });
 }
@@ -587,7 +641,7 @@ fn spawn_legacy_guild_command_cleanup(
 
     let http = Arc::clone(&bot.http);
     let guild_ids: Vec<Id<GuildMarker>> = ready.guilds.iter().map(|g| g.id).collect();
-    let _ = spawn_bounded(bot, false, "legacy_command_cleanup", async move {
+    let admitted = spawn_bounded(bot, false, "legacy_command_cleanup", async move {
         match clear_guild_commands(&http, app_id, &guild_ids).await {
             Ok(cleared) => tracing::info!(
                 cleared_guilds = cleared,
@@ -599,6 +653,11 @@ fn spawn_legacy_guild_command_cleanup(
             ),
         }
     });
+    if !admitted {
+        // Reset guard so a subsequent Ready retries once capacity recovers.
+        bot.purged_legacy_guild_commands
+            .store(false, Ordering::SeqCst);
+    }
 }
 
 fn spawn_audit_gateway_event(event: Event, bot: &DiscordBot) {

@@ -1856,7 +1856,7 @@ async fn mount_ticket_panel_and_bar_mocks(server: &wiremock::MockServer) {
             "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
             "attachments": [], "embeds": [], "pinned": false, "type": 0, "flags": 32768
         })))
-        .expect(1)
+        .expect(2)
         .mount(server)
         .await;
 }
@@ -1881,14 +1881,18 @@ async fn assert_panel_and_bar_requests(
             .any(|w| w == CID_TICKET_PANEL_SELECT.as_bytes())
     );
 
-    let ticket_req = received
+    let ticket_reqs: Vec<_> = received
         .iter()
-        .find(|r| r.url.path().ends_with("/channels/90000/messages"))
-        .ok_or("missing ticket staff bar POST")?;
-    let ticket_body_str = String::from_utf8_lossy(&ticket_req.body);
+        .filter(|r| r.url.path().ends_with("/channels/90000/messages"))
+        .collect();
+    assert_eq!(ticket_reqs.len(), 2, "expected intake + staff bar POSTs");
+    let intake_body_str = String::from_utf8_lossy(&ticket_reqs[0].body);
+    assert!(intake_body_str.contains("GPU fan"));
+    assert!(!intake_body_str.contains(CID_TICKET_BAR_PREFIX));
+    let bar_body_str = String::from_utf8_lossy(&ticket_reqs[1].body);
     for action in ["claim", "unclaim", "close", "reopen", "transcript"] {
         assert!(
-            ticket_body_str.contains(&format!("{CID_TICKET_BAR_PREFIX}{action}:")),
+            bar_body_str.contains(&format!("{CID_TICKET_BAR_PREFIX}{action}:")),
             "missing staff bar button {action} in opened ticket payload"
         );
     }

@@ -445,6 +445,7 @@ struct CommandDispatch<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetLookupMode {
     InGuildMember,
+    OptionalMember,
     Ban,
     Unban,
 }
@@ -705,7 +706,7 @@ async fn handle_unwarn(
     cmd: &ModUnwarnCommand,
 ) -> Result<InteractionResponse, DiscordError> {
     let target = dc
-        .resolve_target(cmd.user, TargetLookupMode::InGuildMember)
+        .resolve_target(cmd.user, TargetLookupMode::OptionalMember)
         .await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_UNWARN_REASON);
     let outcome = match dc
@@ -874,9 +875,7 @@ async fn handle_tempban(
     let duration_secs = parse_duration_secs(&cmd.duration)?;
     let duration_label = format_duration_human(duration_secs);
     let delete_seconds = parse_delete_days_to_seconds(cmd.delete_days)?;
-    let target = dc
-        .resolve_target(cmd.user, TargetLookupMode::InGuildMember)
-        .await?;
+    let target = dc.resolve_target(cmd.user, TargetLookupMode::Ban).await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_TEMPBAN_REASON);
 
     let inf = match dc
@@ -1159,7 +1158,14 @@ async fn resolve_target_info_async(
                 is_guild_owner = snap.is_guild_owner;
                 snap.highest_role_position
             }
-            Ok(None) if mode == TargetLookupMode::Ban && cached_owner_id.is_some() => -1,
+            Ok(None)
+                if matches!(
+                    mode,
+                    TargetLookupMode::Ban | TargetLookupMode::OptionalMember
+                ) && cached_owner_id.is_some() =>
+            {
+                -1
+            }
             Ok(None) => {
                 return Err(DiscordError::Validation(
                     "target member could not be verified in this server".to_owned(),

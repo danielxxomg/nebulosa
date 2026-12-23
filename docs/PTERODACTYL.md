@@ -39,7 +39,7 @@ When `/home/container` exists, Nebulosa automatically resolves its default paths
 
 **Mount Requirement:** Ensure `/home/container/data` is backed by persistent Pterodactyl storage so `/home/container/data/nebulosa.db` survives container restarts.
 
-**Cold-Start Hydration:** If `/home/container/data/nebulosa.db` does not exist on disk at startup and `SUPABASE_DATABASE_URL` is configured, `nebulosa run` automatically restores the local database from Supabase inside a `REPEATABLE READ` snapshot transaction before opening Turso or starting Discord shards. Ticket transcript `html_gzip` blobs are mirrored from local Turso during outbox drain (never duplicated inside `sync_outbox`) up to `transcript_sync_max_bytes`, and expired records are purged per `[retention_days]`.
+**Cold-Start Hydration:** If `/home/container/data/nebulosa.db` does not exist on disk at startup and `SUPABASE_DATABASE_URL` is configured, `nebulosa run` automatically restores the local database from Supabase inside a `REPEATABLE READ` snapshot transaction before opening Turso or starting Discord shards. Ticket transcript `html_gzip` blobs are mirrored from local Turso during outbox drain (never duplicated inside `sync_outbox`) up to `transcript_sync_max_bytes`. Inactive infractions and audit logs are purged per TOML `[retention_days].{infractions,audit_logs}`, while ticket transcripts follow per-guild `/config retention transcript_days:`.
 
 ## 3. Environment Variables & `nebulosa.toml`
 

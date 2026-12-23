@@ -184,6 +184,24 @@ pub async fn handle_voice_state_update(
         .transpose()?;
 
     let transition = tracker.apply_update(guild_id, user_id, new_channel).await;
+    record_voice_transition_audit(guild_id, user_id, transition, deps).await
+}
+
+/// Records an already-computed [`VoiceTransition`] via [`AuditService`].
+///
+/// Kept separate from [`VoiceStateTracker::apply_update`] so the gateway can
+/// update in-memory voice state synchronously in shard order even when optional
+/// audit tasks are shed under load.
+///
+/// # Errors
+///
+/// Returns [`DiscordError`] on local audit persistence failures.
+pub async fn record_voice_transition_audit(
+    guild_id: GuildId,
+    user_id: UserId,
+    transition: VoiceTransition,
+    deps: &BotDependencies,
+) -> Result<Option<AuditRecordOutcome>, DiscordError> {
     let Some(service) = build_audit_service(deps) else {
         return Ok(None);
     };

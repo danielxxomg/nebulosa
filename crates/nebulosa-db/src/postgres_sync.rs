@@ -1,5 +1,6 @@
 //! Supabase Postgres async outbox drain, keepalive worker, hydration, and CTE retention.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -81,6 +82,7 @@ pub(crate) async fn drain_once(
     let fetched = pending.len();
     let mut synced = 0usize;
     let mut quarantined_or_failed = 0usize;
+    let mut failed_entities: HashSet<(GuildId, &str, &str)> = HashSet::new();
 
     // Isolate each outbox row in its own transaction so one poison row never
     // rolls back healthy rows or causes head-of-line blocking forever.
@@ -95,6 +97,18 @@ pub(crate) async fn drain_once(
             continue;
         };
 
+        let entity_key = (
+            record.guild_id,
+            record.entity.as_str(),
+            record.entity_id.as_str(),
+        );
+        if failed_entities.contains(&entity_key) {
+            // Preserve per-entity ordering so a newer delete cannot leapfrog an
+            // earlier failed upsert for the same record.
+            quarantined_or_failed += 1;
+            continue;
+        }
+
         let mut pg_tx = pg_pool.begin().await?;
         match apply_outbox_record_pg(adapter, &mut pg_tx, record, seq).await {
             Ok(()) => {
@@ -108,6 +122,7 @@ pub(crate) async fn drain_once(
             Err(err) => {
                 let _ = pg_tx.rollback().await;
                 if is_row_poison_error(&err) {
+                    failed_entities.insert(entity_key);
                     let newly_quarantined = adapter
                         .record_outbox_failure(
                             seq,
@@ -152,9 +167,11 @@ pub(crate) async fn drain_once(
 pub(crate) fn is_row_poison_error(err: &DbError) -> bool {
     match err {
         DbError::Json(_) | DbError::InvalidData(_) | DbError::Domain(_) => true,
-        DbError::Sqlx(sqlx::Error::Database(db_err)) => db_err.code().is_some_and(|code| {
-            code.starts_with("22") || code.starts_with("23") || code.starts_with("42")
-        }),
+        // Class 42 (syntax/insufficient_privilege/undefined_table) is operational and
+        // must trigger backoff rather than quarantining valid records.
+        DbError::Sqlx(sqlx::Error::Database(db_err)) => db_err
+            .code()
+            .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
         DbError::Turso(_)
         | DbError::Sqlx(_)
         | DbError::Io(_)
@@ -170,6 +187,9 @@ pub(crate) fn select_transcript_blob_for_sync(
     local_blob: Option<Vec<u8>>,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
+    if max_bytes == 0 {
+        return None;
+    }
     match local_blob {
         Some(bytes) if bytes.len() <= max_bytes => Some(bytes),
         Some(bytes) => {
@@ -1762,6 +1782,10 @@ mod tests {
         );
         assert_eq!(
             select_transcript_blob_for_sync(gid, "transcripts/10/1/1", small.clone(), 3),
+            None
+        );
+        assert_eq!(
+            select_transcript_blob_for_sync(gid, "transcripts/10/1/1", Some(Vec::new()), 0),
             None
         );
         assert_eq!(
