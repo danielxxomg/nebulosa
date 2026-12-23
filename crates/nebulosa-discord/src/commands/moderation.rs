@@ -442,6 +442,14 @@ struct CommandDispatch<'a> {
     locale: Locale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetLookupMode {
+    InGuildMember,
+    OptionalMember,
+    Ban,
+    Unban,
+}
+
 impl CommandDispatch<'_> {
     const fn mod_ctx(&self) -> ModerationContext<'_> {
         ModerationContext {
@@ -452,8 +460,12 @@ impl CommandDispatch<'_> {
         }
     }
 
-    fn resolve_target(&self, user: Id<UserMarker>) -> Result<ResolvedTarget, DiscordError> {
-        resolve_target_info(self.tw_guild_id, user, self.resolved, self.cache)
+    async fn resolve_target(
+        &self,
+        user: Id<UserMarker>,
+        mode: TargetLookupMode,
+    ) -> Result<ResolvedTarget, DiscordError> {
+        resolve_target_info_async(self, user, mode).await
     }
 
     fn map_or_propagate(
@@ -498,9 +510,22 @@ pub async fn handle_interaction(
         .map_or_else(|| interaction.application_id.cast(), |u| u.id);
     let bot_user_id = UserId::new(tw_bot_id.get())?;
     let resolved = data.resolved.as_ref();
-    let bot_highest_role_position = cache
-        .member(tw_guild_id, tw_bot_id)
-        .map_or(0, |m| highest_role_pos(m.roles(), resolved, cache));
+    let cached_owner_id = cache.guild(tw_guild_id).map(|g| g.owner_id());
+    let bot_highest_role_position = if let Some(member) = cache.member(tw_guild_id, tw_bot_id) {
+        highest_role_pos(member.roles(), resolved, cache)
+    } else if !matches!(
+        parsed,
+        ModCommand::Lock(_) | ModCommand::Unlock(_) | ModCommand::Logs(_)
+    ) && let Some(rest) = &deps.rest
+    {
+        rest.fetch_member_hierarchy(tw_guild_id, tw_bot_id, cached_owner_id, cache)
+            .await
+            .ok()
+            .flatten()
+            .map_or(0, |snap| snap.highest_role_position)
+    } else {
+        0
+    };
 
     let dc = CommandDispatch {
         service,
@@ -621,7 +646,9 @@ async fn handle_warn(
     dc: &CommandDispatch<'_>,
     cmd: &ModWarnCommand,
 ) -> Result<InteractionResponse, DiscordError> {
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc
+        .resolve_target(cmd.user, TargetLookupMode::InGuildMember)
+        .await?;
     let outcome = match dc
         .service
         .warn(dc.mod_ctx(), &target.target, &cmd.reason)
@@ -678,7 +705,9 @@ async fn handle_unwarn(
     dc: &CommandDispatch<'_>,
     cmd: &ModUnwarnCommand,
 ) -> Result<InteractionResponse, DiscordError> {
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc
+        .resolve_target(cmd.user, TargetLookupMode::OptionalMember)
+        .await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_UNWARN_REASON);
     let outcome = match dc
         .service
@@ -712,7 +741,9 @@ async fn handle_mute(
 ) -> Result<InteractionResponse, DiscordError> {
     let duration_secs = parse_duration_secs(&cmd.duration)?.min(MAX_TIMEOUT_SECS);
     let duration_label = format_duration_human(duration_secs);
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc
+        .resolve_target(cmd.user, TargetLookupMode::InGuildMember)
+        .await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_MUTE_REASON);
 
     let inf = match dc
@@ -746,7 +777,9 @@ async fn handle_unmute(
     dc: &CommandDispatch<'_>,
     cmd: &ModUnmuteCommand,
 ) -> Result<InteractionResponse, DiscordError> {
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc
+        .resolve_target(cmd.user, TargetLookupMode::InGuildMember)
+        .await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_UNMUTE_REASON);
 
     if let Err(err) = dc
@@ -774,7 +807,9 @@ async fn handle_kick(
     dc: &CommandDispatch<'_>,
     cmd: &ModKickCommand,
 ) -> Result<InteractionResponse, DiscordError> {
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc
+        .resolve_target(cmd.user, TargetLookupMode::InGuildMember)
+        .await?;
     let inf = match dc
         .service
         .kick(dc.mod_ctx(), &target.target, &cmd.reason)
@@ -806,7 +841,7 @@ async fn handle_ban(
     cmd: &ModBanCommand,
 ) -> Result<InteractionResponse, DiscordError> {
     let delete_seconds = parse_delete_days_to_seconds(cmd.delete_days)?;
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc.resolve_target(cmd.user, TargetLookupMode::Ban).await?;
     let inf = match dc
         .service
         .ban(dc.mod_ctx(), &target.target, delete_seconds, &cmd.reason)
@@ -840,7 +875,7 @@ async fn handle_tempban(
     let duration_secs = parse_duration_secs(&cmd.duration)?;
     let duration_label = format_duration_human(duration_secs);
     let delete_seconds = parse_delete_days_to_seconds(cmd.delete_days)?;
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc.resolve_target(cmd.user, TargetLookupMode::Ban).await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_TEMPBAN_REASON);
 
     let inf = match dc
@@ -880,7 +915,7 @@ async fn handle_unban(
     dc: &CommandDispatch<'_>,
     cmd: &ModUnbanCommand,
 ) -> Result<InteractionResponse, DiscordError> {
-    let target = dc.resolve_target(cmd.user)?;
+    let target = dc.resolve_target(cmd.user, TargetLookupMode::Unban).await?;
     let reason = normalize_reason(cmd.reason.as_deref(), DEFAULT_UNBAN_REASON);
 
     if let Err(err) = dc
@@ -1050,37 +1085,106 @@ struct ResolvedTarget {
     display_name: String,
 }
 
-fn resolve_target_info(
-    tw_guild_id: Id<twilight_model::id::marker::GuildMarker>,
+async fn resolve_target_info_async(
+    dc: &CommandDispatch<'_>,
     tw_target_id: Id<UserMarker>,
-    resolved: Option<&InteractionDataResolved>,
-    cache: &DefaultInMemoryCache,
+    mode: TargetLookupMode,
 ) -> Result<ResolvedTarget, DiscordError> {
     let user_id = UserId::new(tw_target_id.get())?;
-    let resolved_user = resolved.and_then(|r| r.users.get(&tw_target_id));
-    let cached_user = cache.user(tw_target_id);
-    let resolved_member = resolved.and_then(|r| r.members.get(&tw_target_id));
-    let cached_member = cache.member(tw_guild_id, tw_target_id);
+    let (mut is_bot, mut is_guild_owner, cached_owner_id, local_role_pos) = {
+        let resolved_user = dc.resolved.and_then(|r| r.users.get(&tw_target_id));
+        let cached_user = dc.cache.user(tw_target_id);
+        let resolved_member = dc.resolved.and_then(|r| r.members.get(&tw_target_id));
+        let cached_member = dc.cache.member(dc.tw_guild_id, tw_target_id);
 
-    let is_bot = resolved_user
-        .map(|u| u.bot)
-        .or_else(|| cached_user.as_ref().map(|u| u.bot))
-        .unwrap_or(false);
-    let is_guild_owner = cache
-        .guild(tw_guild_id)
-        .is_some_and(|g| g.owner_id() == tw_target_id);
+        let bot_flag = resolved_user
+            .map(|u| u.bot)
+            .or_else(|| cached_user.as_ref().map(|u| u.bot))
+            .unwrap_or(false);
+        let owner_id = dc.cache.guild(dc.tw_guild_id).map(|g| g.owner_id());
+        let owner_flag = owner_id.is_some_and(|owner| owner == tw_target_id);
 
-    // Non-members (e.g. off-server unban or pre-join ban) hold no guild roles, so -1
-    // avoids false equal-role (0 >= 0) rejections while still guarding self/bot/owner.
-    let highest_role_position = if let Some(member) = resolved_member {
-        highest_role_pos(&member.roles, resolved, cache)
-    } else if let Some(member) = cached_member.as_ref() {
-        highest_role_pos(member.roles(), resolved, cache)
+        let member_roles: Option<&[Id<RoleMarker>]> = resolved_member
+            .map(|m| m.roles.as_slice())
+            .or_else(|| cached_member.as_ref().map(|m| m.roles()));
+
+        let role_pos = member_roles.and_then(|roles| {
+            if roles.is_empty() {
+                return Some(0_i64);
+            }
+            let mut max_pos = i64::MIN;
+            for rid in roles {
+                let pos = dc.cache.role(*rid).map(|r| r.position).or_else(|| {
+                    dc.resolved
+                        .and_then(|res| res.roles.get(rid).map(|r| r.position))
+                })?;
+                max_pos = max_pos.max(pos);
+            }
+            Some(max_pos)
+        });
+        (bot_flag, owner_flag, owner_id, role_pos)
+    };
+    let display_name = resolve_user_display(tw_target_id, dc.resolved, dc.cache);
+
+    let highest_role_position = if let Some(pos) = local_role_pos
+        && (cached_owner_id.is_some() || mode == TargetLookupMode::Unban)
+    {
+        pos
+    } else if mode == TargetLookupMode::Unban {
+        if let Some(rest) = &dc.deps.rest
+            && let Ok(Some(snap)) = rest
+                .fetch_member_hierarchy(dc.tw_guild_id, tw_target_id, cached_owner_id, dc.cache)
+                .await
+        {
+            is_bot = snap.is_bot;
+            is_guild_owner = snap.is_guild_owner;
+            snap.highest_role_position
+        } else {
+            // Off-server unban targets legitimately lack a guild member record.
+            -1
+        }
     } else {
-        -1
+        let Some(rest) = &dc.deps.rest else {
+            return Err(DiscordError::Validation(
+                "cannot verify target member role hierarchy; guild cache unavailable".to_owned(),
+            ));
+        };
+        match rest
+            .fetch_member_hierarchy(dc.tw_guild_id, tw_target_id, cached_owner_id, dc.cache)
+            .await
+        {
+            Ok(Some(snap)) => {
+                is_bot = snap.is_bot;
+                is_guild_owner = snap.is_guild_owner;
+                snap.highest_role_position
+            }
+            Ok(None)
+                if matches!(
+                    mode,
+                    TargetLookupMode::Ban | TargetLookupMode::OptionalMember
+                ) && cached_owner_id.is_some() =>
+            {
+                -1
+            }
+            Ok(None) => {
+                return Err(DiscordError::Validation(
+                    "target member could not be verified in this server".to_owned(),
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    guild_id = %dc.guild_id,
+                    target_id = %tw_target_id,
+                    "cold-cache moderation hierarchy REST lookup failed; failing closed"
+                );
+                return Err(DiscordError::Validation(
+                    "cannot verify target member role hierarchy right now; please retry".to_owned(),
+                ));
+            }
+        }
     };
 
-    let display_name = resolve_user_display(tw_target_id, resolved, cache);
     Ok(ResolvedTarget {
         target: ModerationTarget {
             user_id,

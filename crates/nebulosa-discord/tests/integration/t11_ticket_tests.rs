@@ -20,10 +20,12 @@ use nebulosa_app::{
 };
 use nebulosa_discord::commands::ticket::{
     CID_TICKET_BAR_PREFIX, CID_TICKET_MODAL_OPEN_PREFIX, CID_TICKET_PANEL_SELECT,
-    build_ticket_staff_bar_components, create_command, handle_component, handle_interaction,
-    handle_modal_submit, spawn_ticket_maintenance,
+    build_open_ticket_modal_with_parent, build_ticket_staff_bar_components, create_command,
+    handle_component, handle_interaction, handle_modal_submit, spawn_ticket_maintenance,
 };
-use nebulosa_discord::{BotDependencies, default_cache, validate_v2_components};
+use nebulosa_discord::{
+    BotDependencies, TwilightRestAdapter, default_cache, validate_v2_components,
+};
 use nebulosa_domain::{
     CategoryId, ChannelId, GuildConfig, GuildId, Locale, MAX_NOTES_PER_TICKET, MessageId,
     PermissionKey, RoleId, Ticket, TicketCategory, TicketId, TicketNote, TicketStatus, UserId,
@@ -418,6 +420,7 @@ impl TranscriptStore for InMemoryTranscriptStore {
 struct SpyDiscordPorts {
     next_channel: AtomicU64,
     live_channels: Mutex<HashSet<ChannelId>>,
+    created_parents: Mutex<Vec<Option<ChannelId>>>,
     deleted_channels: Mutex<Vec<ChannelId>>,
     locked_channels: Mutex<Vec<(ChannelId, bool)>>,
     renamed_channels: Mutex<Vec<(ChannelId, String, String)>>,
@@ -434,6 +437,7 @@ impl Default for SpyDiscordPorts {
         Self {
             next_channel: AtomicU64::new(90_000),
             live_channels: Mutex::new(HashSet::new()),
+            created_parents: Mutex::new(Vec::new()),
             deleted_channels: Mutex::new(Vec::new()),
             locked_channels: Mutex::new(Vec::new()),
             renamed_channels: Mutex::new(Vec::new()),
@@ -476,6 +480,9 @@ impl TicketChannelPort for SpyDiscordPorts {
                 .lock()
                 .map_err(|e| AppError::Discord(e.to_string()))?;
             live.insert(cid);
+            if let Ok(mut parents) = self.created_parents.lock() {
+                parents.push(params.parent_category_id);
+            }
             let mut msgs = self
                 .sent_channel_msgs
                 .lock()
@@ -1821,5 +1828,166 @@ async fn category_edit_enforces_duplicate_closed_and_best_effort_rename()
             .await
             .is_err()
     );
+    Ok(())
+}
+
+async fn mount_ticket_panel_and_bar_mocks(server: &wiremock::MockServer) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    Mock::given(method("POST"))
+        .and(path("/api/v10/channels/7777/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "55001", "channel_id": "7777",
+            "author": { "id": "999", "username": "Nebulosa", "discriminator": "0", "bot": true },
+            "content": "", "timestamp": "2026-01-01T00:00:00.000000+00:00",
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "embeds": [], "pinned": false, "type": 0, "flags": 32768
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v10/channels/90000/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "55002", "channel_id": "90000",
+            "author": { "id": "999", "username": "Nebulosa", "discriminator": "0", "bot": true },
+            "content": "", "timestamp": "2026-01-01T00:00:00.000000+00:00",
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [], "embeds": [], "pinned": false, "type": 0, "flags": 32768
+        })))
+        .expect(2)
+        .mount(server)
+        .await;
+}
+
+async fn assert_panel_and_bar_requests(
+    server: &wiremock::MockServer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let received = server.received_requests().await.ok_or("missing requests")?;
+    let panel_req = received
+        .iter()
+        .find(|r| r.url.path().ends_with("/channels/7777/messages"))
+        .ok_or("missing panel POST")?;
+    let panel_body: serde_json::Value = serde_json::from_slice(&panel_req.body)?;
+    assert_eq!(
+        panel_body["allowed_mentions"]["parse"],
+        serde_json::json!([])
+    );
+    assert!(
+        panel_req
+            .body
+            .windows(CID_TICKET_PANEL_SELECT.len())
+            .any(|w| w == CID_TICKET_PANEL_SELECT.as_bytes())
+    );
+
+    let ticket_reqs: Vec<_> = received
+        .iter()
+        .filter(|r| r.url.path().ends_with("/channels/90000/messages"))
+        .collect();
+    assert_eq!(ticket_reqs.len(), 2, "expected intake + staff bar POSTs");
+    let intake_body_str = String::from_utf8_lossy(&ticket_reqs[0].body);
+    assert!(intake_body_str.contains("GPU fan"));
+    assert!(!intake_body_str.contains(CID_TICKET_BAR_PREFIX));
+    let bar_body_str = String::from_utf8_lossy(&ticket_reqs[1].body);
+    for action in ["claim", "unclaim", "close", "reopen", "transcript"] {
+        assert!(
+            bar_body_str.contains(&format!("{CID_TICKET_BAR_PREFIX}{action}:")),
+            "missing staff bar button {action} in opened ticket payload"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ticket_panel_channel_posts_remotely_and_new_ticket_emits_staff_bar_and_parent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = wiremock::MockServer::start().await;
+    mount_ticket_panel_and_bar_mocks(&server).await;
+
+    let host = server.uri().trim_start_matches("http://").to_owned();
+    let http = Arc::new(
+        twilight_http::Client::builder()
+            .token("Bot test-token".to_owned())
+            .proxy(host, true)
+            .ratelimiter(None)
+            .build(),
+    );
+    let rest = Arc::new(TwilightRestAdapter::new(http));
+
+    let mut env = setup_env().await?;
+    env.deps = env.deps.with_rest(rest);
+    let gid = env.guild_id.get();
+    let cat = TicketCategory::new(
+        CategoryId::new(33)?,
+        env.guild_id,
+        "Hardware",
+        None,
+        None,
+        0,
+        Vec::new(),
+    )?;
+    env.ticket_repo.upsert_category(&cat).await?;
+
+    // 1) /ticket panel channel:<7777> posts V2 panel to 7777 and confirms ephemerally.
+    let (panel_ix, panel_data) = make_cmd_interaction(
+        gid,
+        1_000,
+        2_001,
+        &[env.staff_role.get()],
+        Permissions::empty(),
+        vec![subcmd(
+            "panel",
+            vec![CommandDataOption {
+                name: "channel".to_owned(),
+                value: CommandOptionValue::Channel(Id::new(7_777)),
+            }],
+        )],
+    );
+    let panel_resp = handle_interaction(&panel_ix, &panel_data, &env.cache, &env.deps).await?;
+    let panel_flags = panel_resp
+        .data
+        .as_ref()
+        .and_then(|d| d.flags)
+        .ok_or("missing flags")?;
+    assert!(panel_flags.contains(MessageFlags::EPHEMERAL));
+    assert!(assert_v2_response(&panel_resp)?.contains("<#7777>"));
+
+    // 2) Modal built with parent Discord category preserves parent_discord_category_id on submit,
+    // and notify_new_ticket_channel posts the 5-button V2 staff bar via REST.
+    let parent_cid = ChannelId::new(8_888)?;
+    let modal_resp = build_open_ticket_modal_with_parent(&cat, Some(parent_cid))?;
+    let modal_cid = modal_resp
+        .data
+        .as_ref()
+        .and_then(|d| d.custom_id.clone())
+        .ok_or("missing modal custom_id")?;
+    assert_eq!(
+        modal_cid,
+        format!(
+            "{CID_TICKET_MODAL_OPEN_PREFIX}{}:{}",
+            cat.id.get(),
+            parent_cid.get()
+        )
+    );
+
+    let (open_ix, open_modal) = make_modal_interaction(
+        gid,
+        1_000,
+        3_001,
+        modal_cid,
+        vec![("subject".to_owned(), "GPU fan noise".to_owned())],
+    );
+    assert_v2_response(&handle_modal_submit(&open_ix, &open_modal, &env.cache, &env.deps).await?)?;
+    assert_eq!(
+        env.spy
+            .created_parents
+            .lock()
+            .map_err(|e| AppError::Discord(e.to_string()))?
+            .as_slice(),
+        &[Some(parent_cid)]
+    );
+
+    assert_panel_and_bar_requests(&server).await?;
     Ok(())
 }

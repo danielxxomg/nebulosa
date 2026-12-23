@@ -83,6 +83,27 @@ pub(crate) async fn insert_outbox_tx(
     i64_to_u64(seq_i64, "sync_outbox.seq")
 }
 
+fn row_to_leaderboard_entry(row: &Row) -> Result<LeaderboardEntry, DbError> {
+    let uid = UserId::from_db_i64(row.get::<i64>(0)?)?;
+    let score = i64_to_u64(row.get::<i64>(1)?, "leaderboard.score")?;
+    let level = crate::dto::i64_to_u32(row.get::<i64>(2)?, "leaderboard.level")?;
+    let updated_at_epoch_ms = row.get::<i64>(3)?;
+    Ok(LeaderboardEntry {
+        user_id: uid,
+        score,
+        level,
+        updated_at_epoch_ms,
+        rank: None,
+    })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().take(max_chars).collect()
+}
+
 fn row_to_ticket(row: &Row) -> Result<Ticket, DbError> {
     let payload = TicketOutboxPayload {
         id: row.get::<i64>(0)?,
@@ -143,7 +164,7 @@ fn row_to_member_economy(row: &Row) -> Result<MemberEconomy, DbError> {
 }
 
 impl DualDbAdapter {
-    async fn run_immediate_tx<F, T>(&self, notify_outbox: bool, work: F) -> Result<T, AppError>
+    async fn run_immediate_tx_db<F, T>(&self, notify_outbox: bool, work: F) -> Result<T, DbError>
     where
         F: for<'tx> FnOnce(
             &'tx Transaction<'tx>,
@@ -152,27 +173,22 @@ impl DualDbAdapter {
         >,
     {
         let writer_arc = self.writer.as_ref().ok_or_else(|| {
-            AppError::Storage("turso writer connection not initialized".to_owned())
+            DbError::InvalidConfig("turso writer connection not initialized".to_owned())
         })?;
         let out = {
             let mut conn = writer_arc.lock().await;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .await
-                .map_err(DbError::from)
-                .map_err(db_err_to_app)?;
+                .await?;
             let res = work(&tx).await;
             match res {
                 Ok(val) => {
-                    tx.commit()
-                        .await
-                        .map_err(DbError::from)
-                        .map_err(db_err_to_app)?;
+                    tx.commit().await?;
                     Ok(val)
                 }
                 Err(err) => {
                     let _ = tx.rollback().await;
-                    Err(db_err_to_app(err))
+                    Err(err)
                 }
             }
         }?;
@@ -181,6 +197,240 @@ impl DualDbAdapter {
             self.outbox_notify.notify_one();
         }
         Ok(out)
+    }
+
+    async fn run_immediate_tx<F, T>(&self, notify_outbox: bool, work: F) -> Result<T, AppError>
+    where
+        F: for<'tx> FnOnce(
+            &'tx Transaction<'tx>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, DbError>> + Send + 'tx>,
+        >,
+    {
+        self.run_immediate_tx_db(notify_outbox, work)
+            .await
+            .map_err(db_err_to_app)
+    }
+
+    pub(crate) async fn load_local_transcript_blob(
+        &self,
+        guild_id: GuildId,
+        storage_key: &str,
+    ) -> Result<Option<Vec<u8>>, DbError> {
+        let conn = self.read_conn()?;
+        let row = query_opt_row(
+            &conn,
+            "SELECT html_gzip FROM ticket_transcripts \
+             WHERE guild_id = ?1 AND storage_key = ?2",
+            (guild_id.to_db_i64(), storage_key),
+        )
+        .await?;
+        match row {
+            Some(row) => Ok(row.get::<Option<Vec<u8>>>(0)?),
+            None => Ok(None),
+        }
+    }
+
+    /// Increments retry count for a failing outbox row and quarantines it once
+    /// `attempts >= max_attempts`. Returns `true` if newly quarantined.
+    pub(crate) async fn record_outbox_failure(
+        &self,
+        seq: u64,
+        err_msg: &str,
+        max_attempts: u32,
+        now_ms: i64,
+    ) -> Result<bool, DbError> {
+        let seq_i64 = u64_to_i64(seq, "sync_outbox.seq")?;
+        let threshold = i64::from(max_attempts.max(1));
+        let truncated_err = truncate_chars(err_msg, 500);
+
+        self.run_immediate_tx_db(false, move |tx| {
+            Box::pin(async move {
+                let row = query_opt_row(
+                    tx,
+                    "SELECT attempts FROM sync_outbox WHERE seq = ?1 AND synced_at_epoch_ms IS NULL",
+                    (seq_i64,),
+                )
+                .await?;
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                let next_attempts = row.get::<i64>(0)?.saturating_add(1);
+                let should_quarantine = next_attempts >= threshold;
+                if should_quarantine {
+                    tx.execute(
+                        "UPDATE sync_outbox \
+                         SET attempts = ?1, last_error = ?2, quarantined_at_epoch_ms = ?3 \
+                         WHERE seq = ?4",
+                        (next_attempts, truncated_err.as_str(), now_ms, seq_i64),
+                    )
+                    .await?;
+                } else {
+                    tx.execute(
+                        "UPDATE sync_outbox SET attempts = ?1, last_error = ?2 WHERE seq = ?3",
+                        (next_attempts, truncated_err.as_str(), seq_i64),
+                    )
+                    .await?;
+                }
+                Ok(should_quarantine)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn count_quarantined_outbox(&self) -> Result<u64, DbError> {
+        let conn = self.read_conn()?;
+        let row = query_opt_row(
+            &conn,
+            "SELECT COUNT(*) FROM sync_outbox WHERE quarantined_at_epoch_ms IS NOT NULL",
+            (),
+        )
+        .await?;
+        let count_i64 = match row {
+            Some(r) => r.get::<i64>(0)?,
+            None => 0,
+        };
+        i64_to_u64(count_i64, "sync_outbox.quarantined_count")
+    }
+
+    pub(crate) async fn purge_expired_infractions_local(
+        &self,
+        cutoff_epoch_ms: i64,
+        limit: u32,
+    ) -> Result<u64, DbError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let now_ms = self.clock.now_epoch_ms();
+        let deleted = self
+            .run_immediate_tx_db(false, move |tx| {
+                Box::pin(async move {
+                    let rows = query_all_rows(
+                        tx,
+                        "SELECT guild_id, id FROM infractions \
+                         WHERE active = 0 AND created_at_epoch_ms < ?1 \
+                         ORDER BY created_at_epoch_ms ASC, guild_id ASC, id ASC LIMIT ?2",
+                        (cutoff_epoch_ms, i64::from(limit)),
+                    )
+                    .await?;
+                    if rows.is_empty() {
+                        return Ok(0_u64);
+                    }
+                    let mut victims = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        victims.push((row.get::<i64>(0)?, row.get::<i64>(1)?));
+                    }
+
+                    let mut changed = 0_u64;
+                    for (gid_i64, inf_i64) in victims {
+                        let affected = tx
+                            .execute(
+                                "DELETE FROM infractions \
+                                 WHERE guild_id = ?1 AND id = ?2 AND active = 0",
+                                (gid_i64, inf_i64),
+                            )
+                            .await?;
+                        if affected == 0 {
+                            continue;
+                        }
+                        changed = changed.saturating_add(affected);
+                        let gid = GuildId::from_db_i64(gid_i64)?;
+                        let inf_id = InfractionId::from_db_i64(inf_i64)?;
+                        let payload_json = serde_json::to_string(&DeleteEntityOutboxPayload {
+                            guild_id: gid_i64,
+                            id: Some(inf_i64),
+                            ticket_id: None,
+                            user_id: None,
+                            storage_key: None,
+                        })?;
+                        let outbox = OutboxRecord::new(
+                            gid,
+                            OutboxEntity::Infraction,
+                            inf_id.get().to_string(),
+                            OutboxOp::Delete,
+                            payload_json,
+                            now_ms,
+                        )?;
+                        let _ = insert_outbox_tx(tx, &outbox).await?;
+                    }
+                    Ok(changed)
+                })
+            })
+            .await?;
+
+        if deleted > 0 {
+            self.outbox_notify.notify_one();
+        }
+        Ok(deleted)
+    }
+
+    pub(crate) async fn purge_expired_audit_logs_local(
+        &self,
+        cutoff_epoch_ms: i64,
+        limit: u32,
+    ) -> Result<u64, DbError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let now_ms = self.clock.now_epoch_ms();
+        let deleted = self
+            .run_immediate_tx_db(false, move |tx| {
+                Box::pin(async move {
+                    let rows = query_all_rows(
+                        tx,
+                        "SELECT guild_id, id FROM audit_logs \
+                         WHERE created_at_epoch_ms < ?1 \
+                         ORDER BY created_at_epoch_ms ASC, guild_id ASC, id ASC LIMIT ?2",
+                        (cutoff_epoch_ms, i64::from(limit)),
+                    )
+                    .await?;
+                    if rows.is_empty() {
+                        return Ok(0_u64);
+                    }
+                    let mut victims = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        victims.push((row.get::<i64>(0)?, row.get::<i64>(1)?));
+                    }
+
+                    let mut changed = 0_u64;
+                    for (gid_i64, audit_i64) in victims {
+                        let affected = tx
+                            .execute(
+                                "DELETE FROM audit_logs WHERE guild_id = ?1 AND id = ?2",
+                                (gid_i64, audit_i64),
+                            )
+                            .await?;
+                        if affected == 0 {
+                            continue;
+                        }
+                        changed = changed.saturating_add(affected);
+                        let gid = GuildId::from_db_i64(gid_i64)?;
+                        let payload_json = serde_json::to_string(&DeleteEntityOutboxPayload {
+                            guild_id: gid_i64,
+                            id: Some(audit_i64),
+                            ticket_id: None,
+                            user_id: None,
+                            storage_key: None,
+                        })?;
+                        let outbox = OutboxRecord::new(
+                            gid,
+                            OutboxEntity::AuditLog,
+                            audit_i64.cast_unsigned().to_string(),
+                            OutboxOp::Delete,
+                            payload_json,
+                            now_ms,
+                        )?;
+                        let _ = insert_outbox_tx(tx, &outbox).await?;
+                    }
+                    Ok(changed)
+                })
+            })
+            .await?;
+
+        if deleted > 0 {
+            self.outbox_notify.notify_one();
+        }
+        Ok(deleted)
     }
 
     pub(crate) fn read_conn(&self) -> Result<Connection, DbError> {
@@ -1224,12 +1474,44 @@ impl EconomyRepo for DualDbAdapter {
             if limit == 0 {
                 return Ok(Vec::new());
             }
-            let all = self.list_all_member_scores(guild_id, sort).await?;
-            Ok(all
-                .into_iter()
-                .skip(offset as usize)
-                .take(limit as usize)
-                .collect())
+            let conn = self.read_conn().map_err(db_err_to_app)?;
+            let sql = match sort {
+                LeaderboardSort::Xp => {
+                    "SELECT user_id, xp, level, updated_at_epoch_ms \
+                     FROM member_economy WHERE guild_id = ?1 \
+                     ORDER BY xp DESC, updated_at_epoch_ms ASC, (user_id >= 0) DESC, user_id ASC \
+                     LIMIT ?2 OFFSET ?3"
+                }
+                LeaderboardSort::Coins => {
+                    "SELECT user_id, coins, level, updated_at_epoch_ms \
+                     FROM member_economy WHERE guild_id = ?1 \
+                     ORDER BY coins DESC, updated_at_epoch_ms ASC, (user_id >= 0) DESC, user_id ASC \
+                     LIMIT ?2 OFFSET ?3"
+                }
+            };
+            let rows = query_all_rows(
+                &conn,
+                sql,
+                (guild_id.to_db_i64(), i64::from(limit), i64::from(offset)),
+            )
+            .await
+            .map_err(db_err_to_app)?;
+
+            let mut entries = Vec::with_capacity(rows.len());
+            for (idx, row) in rows.iter().enumerate() {
+                let mut entry = row_to_leaderboard_entry(row).map_err(db_err_to_app)?;
+                entry.rank = if entry.score == 0 {
+                    None
+                } else {
+                    let pos = usize::try_from(offset)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(idx)
+                        .saturating_add(1);
+                    u32::try_from(pos).ok()
+                };
+                entries.push(entry);
+            }
+            Ok(entries)
         })
     }
 
@@ -1257,37 +1539,8 @@ impl EconomyRepo for DualDbAdapter {
                 .map_err(db_err_to_app)?;
 
             let mut entries = Vec::with_capacity(rows.len());
-            for row in rows {
-                let uid = UserId::from_db_i64(
-                    row.get::<i64>(0)
-                        .map_err(DbError::from)
-                        .map_err(db_err_to_app)?,
-                )?;
-                let score = i64_to_u64(
-                    row.get::<i64>(1)
-                        .map_err(DbError::from)
-                        .map_err(db_err_to_app)?,
-                    "leaderboard.score",
-                )
-                .map_err(db_err_to_app)?;
-                let level = crate::dto::i64_to_u32(
-                    row.get::<i64>(2)
-                        .map_err(DbError::from)
-                        .map_err(db_err_to_app)?,
-                    "leaderboard.level",
-                )
-                .map_err(db_err_to_app)?;
-                let updated_at_epoch_ms = row
-                    .get::<i64>(3)
-                    .map_err(DbError::from)
-                    .map_err(db_err_to_app)?;
-                entries.push(LeaderboardEntry {
-                    user_id: uid,
-                    score,
-                    level,
-                    updated_at_epoch_ms,
-                    rank: None,
-                });
+            for row in &rows {
+                entries.push(row_to_leaderboard_entry(row).map_err(db_err_to_app)?);
             }
 
             sort_leaderboard(&mut entries);
@@ -1318,7 +1571,7 @@ impl OutboxRepo for DualDbAdapter {
                 "SELECT seq, guild_id, entity_type, entity_id, op, payload_json, \
                  created_at_epoch_ms, synced_at_epoch_ms \
                  FROM sync_outbox \
-                 WHERE synced_at_epoch_ms IS NULL \
+                 WHERE synced_at_epoch_ms IS NULL AND quarantined_at_epoch_ms IS NULL \
                  ORDER BY seq ASC LIMIT ?1",
                 (i64::from(limit),),
             )

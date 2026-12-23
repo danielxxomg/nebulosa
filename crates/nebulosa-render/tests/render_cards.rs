@@ -160,6 +160,7 @@ async fn renders_all_card_kinds_across_all_locales_in_webp_and_png()
             xp: 48_250,
             rank: Some(3),
             coins: 1_250,
+            base_xp: 100,
         },
         CardKind::Rank {
             username: "Newcomer".to_owned(),
@@ -167,6 +168,7 @@ async fn renders_all_card_kinds_across_all_locales_in_webp_and_png()
             xp: 0,
             rank: None,
             coins: 100,
+            base_xp: 100,
         },
         CardKind::Banana {
             username: "BananaPilot".to_owned(),
@@ -212,7 +214,8 @@ async fn renders_all_card_kinds_across_all_locales_in_webp_and_png()
 }
 
 #[tokio::test]
-async fn semaphore_saturation_falls_back_to_static_png() -> Result<(), Box<dyn std::error::Error>> {
+async fn semaphore_saturation_rejects_unguarded_png_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
     let renderer = build_renderer(1)?.with_acquire_timeout(Duration::from_millis(20));
     let _held_permit = renderer.permits().acquire().await?;
     assert_eq!(renderer.available_permits(), 0);
@@ -226,9 +229,14 @@ async fn semaphore_saturation_falls_back_to_static_png() -> Result<(), Box<dyn s
         },
     };
 
-    let fallback = renderer.render_card(request).await?;
-    assert_eq!(fallback.format, CardFormat::Png);
-    assert_valid_png(&fallback.bytes);
+    let Err(err) = renderer.render_card(request).await else {
+        return Err("saturated semaphore must not spawn unguarded PNG render".into());
+    };
+    assert!(
+        matches!(err, nebulosa_app::AppError::Render(_)),
+        "expected AppError::Render, got {err:?}"
+    );
+    assert_eq!(renderer.available_permits(), 0);
     Ok(())
 }
 
@@ -255,6 +263,7 @@ fn audits_uncovered_characters_for_all_ftl_bundles_and_card_templates()
             xp: 1200,
             rank: Some(1),
             coins: 750,
+            base_xp: 100,
         },
         CardKind::Rank {
             username: "NebulosaUser".to_owned(),
@@ -262,6 +271,7 @@ fn audits_uncovered_characters_for_all_ftl_bundles_and_card_templates()
             xp: 0,
             rank: None,
             coins: 0,
+            base_xp: 100,
         },
         CardKind::Banana {
             username: "NebulosaUser".to_owned(),

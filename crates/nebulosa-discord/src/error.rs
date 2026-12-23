@@ -9,7 +9,9 @@ use twilight_model::http::interaction::InteractionResponse;
 use twilight_util::builder::interaction_response::ChannelMessageBuilder;
 use twilight_util::builder::message::{ContainerBuilder, TextDisplayBuilder};
 
-use crate::components::{NEBULOSA_ERROR_ACCENT_COLOR, truncate_chars, validate_v2_components};
+use crate::components::{
+    NEBULOSA_ERROR_ACCENT_COLOR, no_allowed_mentions, truncate_chars, validate_v2_components,
+};
 
 /// Errors produced by the Discord gateway, HTTP, RBAC, and Components V2 adapter.
 #[derive(Debug, Error)]
@@ -136,6 +138,7 @@ pub fn build_ephemeral_error_response(
 
     ChannelMessageBuilder::new()
         .flags(MessageFlags::EPHEMERAL | MessageFlags::IS_COMPONENTS_V2)
+        .allowed_mentions(no_allowed_mentions())
         .components(validated)
         .build()
 }

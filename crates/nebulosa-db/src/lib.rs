@@ -19,10 +19,16 @@ use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use turso::{Builder, Connection, Database};
 
-pub use migrations::{POSTGRES_MIGRATION_0001, TURSO_MIGRATION_0001};
+pub use migrations::{POSTGRES_MIGRATION_0001, TURSO_MIGRATION_0001, TURSO_MIGRATION_0002};
 
 /// Maximum Supabase Free Tier connection pool budget for the bot process.
 pub const MAX_SUPABASE_CONNECTIONS: u32 = 5;
+
+/// Default maximum `html_gzip` transcript payload size mirrored to Supabase (`1 MiB`).
+pub const DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES: usize = 1_048_576;
+
+/// Default maximum consecutive row-level failures before quarantining a poison outbox row.
+pub const DEFAULT_MAX_OUTBOX_ATTEMPTS: u32 = 5;
 
 const LOCAL_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,6 +74,8 @@ pub struct DbConfig {
     pub supabase_url: Option<String>,
     /// Bounded Postgres pool size (`1..=5`).
     pub supabase_max_connections: u32,
+    /// Maximum `html_gzip` transcript payload size mirrored to Supabase `BYTEA` (`0` = metadata only).
+    pub transcript_sync_max_bytes: usize,
 }
 
 impl DbConfig {
@@ -96,6 +104,8 @@ pub struct DrainOutcome {
     pub fetched: usize,
     /// Number of records committed to Postgres and marked synced locally.
     pub synced: usize,
+    /// Number of poison rows that hit a row-level error and were retried or quarantined.
+    pub quarantined_or_failed: usize,
 }
 
 /// Summary returned by cold-start hydration.
@@ -209,6 +219,7 @@ impl DualDbAdapter {
             turso_path: PathBuf::from(":memory:"),
             supabase_url: None,
             supabase_max_connections: MAX_SUPABASE_CONNECTIONS,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         })
         .await
     }
@@ -387,14 +398,53 @@ impl DualDbAdapter {
         postgres_sync::hydrate_if_missing_with_pool(config, pg_pool, page_size).await
     }
 
-    /// Drains up to `batch_limit` pending local outbox rows to Supabase Postgres inside
-    /// one transaction and marks them synced locally ONLY after Postgres commits.
+    /// Drains up to `batch_limit` pending local outbox rows to Supabase Postgres using
+    /// per-row transactions so poison rows quarantine without blocking healthy rows.
     ///
     /// # Errors
     ///
-    /// Returns [`DbError`] if reading local outbox, Postgres commit, or `mark_synced` fails.
+    /// Returns [`DbError`] on connectivity/transient errors (backing off without burning attempts).
     pub async fn drain_outbox_once(&self, batch_limit: u32) -> Result<DrainOutcome, DbError> {
         postgres_sync::drain_once(self, batch_limit).await
+    }
+
+    /// Returns the number of local outbox rows quarantined after exceeding max retry attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on query failure.
+    pub async fn quarantined_outbox_count(&self) -> Result<u64, DbError> {
+        self.count_quarantined_outbox().await
+    }
+
+    /// Purges up to `limit` inactive (`active = 0`) infractions older than `cutoff_epoch_ms`
+    /// locally via CTE delete and emits outbox delete tombstones for Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on Turso execution failure.
+    pub async fn purge_expired_infractions(
+        &self,
+        cutoff_epoch_ms: i64,
+        limit: u32,
+    ) -> Result<u64, DbError> {
+        self.purge_expired_infractions_local(cutoff_epoch_ms, limit)
+            .await
+    }
+
+    /// Purges up to `limit` audit log rows older than `cutoff_epoch_ms` locally via CTE delete
+    /// and emits outbox delete tombstones for Postgres.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on Turso execution failure.
+    pub async fn purge_expired_audit_logs(
+        &self,
+        cutoff_epoch_ms: i64,
+        limit: u32,
+    ) -> Result<u64, DbError> {
+        self.purge_expired_audit_logs_local(cutoff_epoch_ms, limit)
+            .await
     }
 
     /// Spawns the background outbox drain + exponential backoff + keepalive worker.
@@ -503,7 +553,7 @@ mod probe_tests {
             .await
             .err()
             .map_or_else(String::new, |e| e.to_string());
-        assert!(!err.is_empty());
+        assert_ne!(err, "");
         assert!(!err.contains("super_secret_pg_pw_999"));
 
         let invalid_url = "not-a-valid-postgres-url:super_secret_pg_pw_999";
@@ -511,7 +561,7 @@ mod probe_tests {
             .await
             .err()
             .map_or_else(String::new, |e| e.to_string());
-        assert!(!parse_err.is_empty());
+        assert_ne!(parse_err, "");
         assert!(!parse_err.contains("super_secret_pg_pw_999"));
     }
 }

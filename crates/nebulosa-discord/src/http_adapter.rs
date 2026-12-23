@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use nebulosa_app::{
     AppError, ArchivedAttachment, ArchivedMessage, BoxFuture, CardDeliveryPort, CardFormat,
@@ -10,6 +12,7 @@ use nebulosa_app::{
     TicketChannelPort,
 };
 use nebulosa_domain::{ChannelId, DomainError, GuildId, MessageId, RoleId, UserId};
+use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_http::Client as HttpClient;
 use twilight_http::error::ErrorType;
 use twilight_http::request::AuditLogReason;
@@ -32,16 +35,29 @@ use twilight_util::builder::message::{ContainerBuilder, TextDisplayBuilder};
 
 use crate::components::{
     NEBULOSA_ACCENT_COLOR, build_v2_card_attachment_components,
-    build_v2_file_attachment_components, truncate_chars, validate_v2_components,
+    build_v2_file_attachment_components, no_allowed_mentions, truncate_chars,
+    validate_v2_components,
 };
 
 const MAX_DISCORD_TIMEOUT_SECS: u64 = 28 * 24 * 3600;
+
+/// Verified guild member hierarchy snapshot fetched via Discord REST on cache misses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberHierarchySnapshot {
+    /// Whether the target account is a Discord bot.
+    pub is_bot: bool,
+    /// Whether the target is the guild owner.
+    pub is_guild_owner: bool,
+    /// Target member's highest Discord role position.
+    pub highest_role_position: i64,
+}
 
 /// Twilight REST client adapter implementing [`DiscordGatewayPort`].
 #[derive(Clone)]
 pub struct TwilightRestAdapter {
     http: Arc<HttpClient>,
     clock: Arc<dyn ClockPort>,
+    bot_user_id: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for TwilightRestAdapter {
@@ -58,7 +74,126 @@ impl TwilightRestAdapter {
         Self {
             http,
             clock: Arc::new(SystemClock),
+            bot_user_id: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Configures the bot's own Discord user ID so private ticket channels receive an
+    /// explicit bot permission overwrite even without `ADMINISTRATOR`.
+    #[must_use]
+    pub fn with_bot_user_id(self, bot_user_id: UserId) -> Self {
+        self.set_bot_user_id(bot_user_id);
+        self
+    }
+
+    /// Updates the bot's Discord user ID (for example after receiving `Event::Ready`).
+    pub fn set_bot_user_id(&self, bot_user_id: UserId) {
+        self.bot_user_id.store(bot_user_id.get(), Ordering::Release);
+    }
+
+    fn bot_user_id(&self) -> Option<UserId> {
+        UserId::new(self.bot_user_id.load(Ordering::Acquire)).ok()
+    }
+
+    /// Fetches a guild member's bot flag, guild-owner status, and highest role position
+    /// via Discord REST when cache/resolved payloads are incomplete.
+    ///
+    /// Returns `Ok(None)` strictly when Discord responds with HTTP `404` (user is not a member).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Discord`] if REST lookups fail or role positions cannot be resolved.
+    pub async fn fetch_member_hierarchy(
+        &self,
+        guild_id: Id<GuildMarker>,
+        user_id: Id<UserMarker>,
+        cached_owner_id: Option<Id<UserMarker>>,
+        cache: &DefaultInMemoryCache,
+    ) -> Result<Option<MemberHierarchySnapshot>, AppError> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.fetch_member_hierarchy_inner(guild_id, user_id, cached_owner_id, cache),
+        )
+        .await
+        .map_err(|_| {
+            AppError::Discord("timed out verifying member hierarchy via Discord REST".to_owned())
+        })?
+    }
+
+    async fn fetch_member_hierarchy_inner(
+        &self,
+        guild_id: Id<GuildMarker>,
+        user_id: Id<UserMarker>,
+        cached_owner_id: Option<Id<UserMarker>>,
+        cache: &DefaultInMemoryCache,
+    ) -> Result<Option<MemberHierarchySnapshot>, AppError> {
+        let member = match self.http.guild_member(guild_id, user_id).await {
+            Ok(resp) => resp
+                .model()
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorType::Response { status, .. } if status.get() == 404
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(AppError::Discord(err.to_string())),
+        };
+
+        let owner_id = if let Some(owner) = cached_owner_id {
+            owner
+        } else {
+            self.http
+                .guild(guild_id)
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?
+                .model()
+                .await
+                .map_err(|err| AppError::Discord(err.to_string()))?
+                .owner_id
+        };
+
+        let highest_role_position = if member.roles.is_empty() {
+            0
+        } else {
+            let mut max_pos: Option<i64> = None;
+            let mut missing_role = false;
+            for rid in &member.roles {
+                if let Some(role) = cache.role(*rid) {
+                    max_pos = Some(max_pos.map_or(role.position, |prev| prev.max(role.position)));
+                } else {
+                    missing_role = true;
+                    break;
+                }
+            }
+            if missing_role {
+                let roles = self
+                    .http
+                    .roles(guild_id)
+                    .await
+                    .map_err(|err| AppError::Discord(err.to_string()))?
+                    .models()
+                    .await
+                    .map_err(|err| AppError::Discord(err.to_string()))?;
+                max_pos = member
+                    .roles
+                    .iter()
+                    .filter_map(|rid| roles.iter().find(|r| r.id == *rid).map(|r| r.position))
+                    .max();
+            }
+            max_pos.ok_or_else(|| {
+                AppError::Discord("unable to resolve role positions for guild member".to_owned())
+            })?
+        };
+
+        Ok(Some(MemberHierarchySnapshot {
+            is_bot: member.user.bot,
+            is_guild_owner: owner_id == user_id,
+            highest_role_position,
+        }))
     }
 
     /// Overrides the [`ClockPort`] (useful for deterministic timeout tests).
@@ -86,10 +221,12 @@ impl TwilightRestAdapter {
         components: &[Component],
     ) -> Result<MessageId, AppError> {
         validate_v2_components(components).map_err(|err| AppError::Discord(err.to_string()))?;
+        let empty_mentions = no_allowed_mentions();
         let message = self
             .http
             .create_message(tw_channel(channel_id))
             .flags(MessageFlags::IS_COMPONENTS_V2)
+            .allowed_mentions(Some(&empty_mentions))
             .components(components)
             .await
             .map_err(|err| AppError::Discord(err.to_string()))?
@@ -131,10 +268,12 @@ impl TwilightRestAdapter {
             1,
         )];
 
+        let empty_mentions = no_allowed_mentions();
         let message = self
             .http
             .create_message(tw_channel(channel_id))
             .flags(MessageFlags::IS_COMPONENTS_V2)
+            .allowed_mentions(Some(&empty_mentions))
             .components(&components)
             .attachments(&attachments)
             .await
@@ -158,10 +297,12 @@ impl TwilightRestAdapter {
                 .map_err(|err| AppError::Discord(err.to_string()))?;
         let attachments = [Attachment::from_bytes(filename.to_owned(), bytes, 1)];
 
+        let empty_mentions = no_allowed_mentions();
         let message = self
             .http
             .create_message(channel_id)
             .flags(MessageFlags::IS_COMPONENTS_V2)
+            .allowed_mentions(Some(&empty_mentions))
             .components(&components)
             .attachments(&attachments)
             .await
@@ -300,6 +441,17 @@ impl TicketChannelPort for TwilightRestAdapter {
                     kind: ChannelOverwriteType::Member,
                 },
             ];
+
+            if let Some(bot_id) = self.bot_user_id()
+                && bot_id != params.author_id
+            {
+                overwrites.push(ChannelOverwrite {
+                    allow: staff_allow,
+                    deny: Permissions::empty(),
+                    id: Id::new(bot_id.get()),
+                    kind: ChannelOverwriteType::Member,
+                });
+            }
 
             let mut seen_roles = BTreeSet::from([params.guild_id.get()]);
             for role_id in params.staff_role_ids {
@@ -525,9 +677,11 @@ impl DiscordGatewayPort for TwilightRestAdapter {
                 .await
                 .map_err(|err| AppError::Discord(err.to_string()))?;
             let components = build_text_v2_components(text)?;
+            let empty_mentions = no_allowed_mentions();
             self.http
                 .create_message(dm.id)
                 .flags(MessageFlags::IS_COMPONENTS_V2)
+                .allowed_mentions(Some(&empty_mentions))
                 .components(&components)
                 .await
                 .map_err(|err| AppError::Discord(err.to_string()))?;
@@ -779,11 +933,16 @@ mod tests {
         assert_eq!(body_json["flags"], 32768);
         assert!(body_json["content"].is_null());
         assert!(body_json["components"].is_array());
+        assert_eq!(
+            body_json["allowed_mentions"]["parse"],
+            serde_json::json!([])
+        );
 
         let multipart_str = String::from_utf8_lossy(&requests[1].body);
         assert!(multipart_str.contains("card.webp"));
         assert!(multipart_str.contains("attachment://card.webp"));
         assert!(multipart_str.contains("32768"));
+        assert!(multipart_str.contains("\"allowed_mentions\":{\"parse\":[]}"));
         Ok(())
     }
 
@@ -967,50 +1126,41 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn ticket_channel_port_lock_create_and_history_roundtrip()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let server = MockServer::start().await;
-        let gid = GuildId::new(100)?;
-        let cid = ChannelId::new(500)?;
-        let missing_cid = ChannelId::new(501)?;
-        let uid = UserId::new(200)?;
-        let staff_role = RoleId::new(301)?;
-
+    async fn mount_ticket_channel_mocks(server: &MockServer) {
         Mock::given(method("GET"))
             .and(path("/api/v10/channels/500"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "500", "type": 0, "guild_id": "100",
                 "permission_overwrites": [{ "id": "100", "type": 0, "allow": "0", "deny": "1024" }]
             })))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v10/channels/501"))
             .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
                 "message": "Unknown Channel", "code": 10003
             })))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/api/v10/channels/500/permissions/100"))
             .and(header("x-audit-log-reason", "lock%2Dcheck"))
             .respond_with(ResponseTemplate::new(204))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v10/guilds/100/channels"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "502", "type": 0, "guild_id": "100", "name": "ticket-0001"
             })))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("DELETE"))
             .and(path("/api/v10/channels/502"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "502", "type": 0
             })))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v10/channels/500/messages"))
@@ -1030,10 +1180,64 @@ mod tests {
                     "2026-01-01T00:00:01.000000+00:00"
                 )
             ])))
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
-        let adapter = TwilightRestAdapter::new(wiremock_http(&server));
+    async fn assert_ticket_channel_requests(
+        server: &MockServer,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let received = server.received_requests().await.ok_or("missing requests")?;
+        let put_req = received
+            .iter()
+            .find(|req| {
+                req.method.as_str() == "PUT" && req.url.path().ends_with("/permissions/100")
+            })
+            .ok_or("missing PUT permissions request")?;
+        let put_json: serde_json::Value = serde_json::from_slice(&put_req.body)?;
+        assert_eq!(put_json["deny"], "1024");
+
+        let create_req = received
+            .iter()
+            .find(|req| {
+                req.method.as_str() == "POST" && req.url.path().ends_with("/guilds/100/channels")
+            })
+            .ok_or("missing POST guilds/100/channels request")?;
+        let create_json: serde_json::Value = serde_json::from_slice(&create_req.body)?;
+        let expected_bot_allow = (Permissions::VIEW_CHANNEL
+            | Permissions::SEND_MESSAGES
+            | Permissions::READ_MESSAGE_HISTORY
+            | Permissions::ATTACH_FILES
+            | Permissions::EMBED_LINKS
+            | Permissions::MANAGE_MESSAGES)
+            .bits()
+            .to_string();
+        let overwrites = create_json["permission_overwrites"]
+            .as_array()
+            .ok_or("missing permission_overwrites")?;
+        assert!(
+            overwrites.iter().any(|ov| ov["id"] == "999"
+                && ov["type"] == 1
+                && ov["allow"] == expected_bot_allow),
+            "expected explicit bot member overwrite in {overwrites:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_channel_port_lock_create_and_history_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        let gid = GuildId::new(100)?;
+        let cid = ChannelId::new(500)?;
+        let missing_cid = ChannelId::new(501)?;
+        let uid = UserId::new(200)?;
+        let staff_role = RoleId::new(301)?;
+
+        mount_ticket_channel_mocks(&server).await;
+
+        let adapter =
+            TwilightRestAdapter::new(wiremock_http(&server)).with_bot_user_id(UserId::new(999)?);
         assert!(adapter.channel_exists(cid).await?);
         assert!(!adapter.channel_exists(missing_cid).await?);
         adapter
@@ -1060,17 +1264,7 @@ mod tests {
         assert_eq!(history[0].author_name, "Alice");
         assert_eq!(history[1].attachments[0].filename, "log.txt");
 
-        let put_req = server
-            .received_requests()
-            .await
-            .ok_or("missing requests")?
-            .into_iter()
-            .find(|req| {
-                req.method.as_str() == "PUT" && req.url.path().ends_with("/permissions/100")
-            })
-            .ok_or("missing PUT permissions request")?;
-        let put_json: serde_json::Value = serde_json::from_slice(&put_req.body)?;
-        assert_eq!(put_json["deny"], "1024");
+        assert_ticket_channel_requests(&server).await?;
         Ok(())
     }
 

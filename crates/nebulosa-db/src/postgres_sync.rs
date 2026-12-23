@@ -1,5 +1,6 @@
 //! Supabase Postgres async outbox drain, keepalive worker, hydration, and CTE retention.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,7 +18,10 @@ use crate::dto::{
     TicketOutboxPayload, TranscriptMetadataOutboxPayload, i64_to_u32, i64_to_u64, u64_to_i64,
 };
 use crate::migrations::migrate_turso;
-use crate::{DbConfig, DbError, DrainOutcome, DualDbAdapter, HydrationOutcome, OutboxWorkerConfig};
+use crate::{
+    DEFAULT_MAX_OUTBOX_ATTEMPTS, DbConfig, DbError, DrainOutcome, DualDbAdapter, HydrationOutcome,
+    OutboxWorkerConfig,
+};
 
 pub(crate) const POSTGRES_TRANSCRIPT_RETENTION_SQL: &str = "\
 WITH expired AS (\
@@ -76,33 +80,134 @@ pub(crate) async fn drain_once(
     }
 
     let fetched = pending.len();
-    let mut seqs = Vec::with_capacity(fetched);
-    let mut pg_tx = pg_pool.begin().await?;
+    let mut synced = 0usize;
+    let mut quarantined_or_failed = 0usize;
+    let mut failed_entities: HashSet<(GuildId, &str, &str)> = HashSet::new();
 
+    // Isolate each outbox row in its own transaction so one poison row never
+    // rolls back healthy rows or causes head-of-line blocking forever.
     for record in &pending {
-        let seq = record
-            .seq
-            .ok_or_else(|| DbError::InvalidData("pending outbox record missing seq".to_owned()))?;
-        apply_outbox_record_pg(&mut pg_tx, record, seq).await?;
-        seqs.push(seq);
+        let now_ms = adapter.clock.now_epoch_ms();
+        let Some(seq) = record.seq else {
+            tracing::error!(
+                entity = record.entity.as_str(),
+                "pending outbox record missing seq"
+            );
+            quarantined_or_failed += 1;
+            continue;
+        };
+
+        let entity_key = (
+            record.guild_id,
+            record.entity.as_str(),
+            record.entity_id.as_str(),
+        );
+        if failed_entities.contains(&entity_key) {
+            // Preserve per-entity ordering so a newer delete cannot leapfrog an
+            // earlier failed upsert for the same record.
+            quarantined_or_failed += 1;
+            continue;
+        }
+
+        let mut pg_tx = pg_pool.begin().await?;
+        match apply_outbox_record_pg(adapter, &mut pg_tx, record, seq).await {
+            Ok(()) => {
+                pg_tx.commit().await?;
+                adapter
+                    .mark_synced(&[seq], now_ms)
+                    .await
+                    .map_err(|err| DbError::InvalidData(err.to_string()))?;
+                synced += 1;
+            }
+            Err(err) => {
+                let _ = pg_tx.rollback().await;
+                if is_row_poison_error(&err) {
+                    failed_entities.insert(entity_key);
+                    let newly_quarantined = adapter
+                        .record_outbox_failure(
+                            seq,
+                            &err.to_string(),
+                            DEFAULT_MAX_OUTBOX_ATTEMPTS,
+                            now_ms,
+                        )
+                        .await?;
+                    if newly_quarantined {
+                        tracing::error!(
+                            seq,
+                            guild_id = %record.guild_id,
+                            entity = record.entity.as_str(),
+                            error = %err,
+                            max_attempts = DEFAULT_MAX_OUTBOX_ATTEMPTS,
+                            "quarantined poison outbox row after max retries"
+                        );
+                    } else {
+                        tracing::warn!(
+                            seq,
+                            guild_id = %record.guild_id,
+                            entity = record.entity.as_str(),
+                            error = %err,
+                            "isolated failing outbox row; continuing batch"
+                        );
+                    }
+                    quarantined_or_failed += 1;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
-
-    // Only mark local Turso outbox rows synced AFTER Postgres commits.
-    pg_tx.commit().await?;
-
-    let now_ms = adapter.clock.now_epoch_ms();
-    adapter
-        .mark_synced(&seqs, now_ms)
-        .await
-        .map_err(|err| DbError::InvalidData(err.to_string()))?;
 
     Ok(DrainOutcome {
         fetched,
-        synced: seqs.len(),
+        synced,
+        quarantined_or_failed,
     })
 }
 
+pub(crate) fn is_row_poison_error(err: &DbError) -> bool {
+    match err {
+        DbError::Json(_) | DbError::InvalidData(_) | DbError::Domain(_) => true,
+        // Class 42 (syntax/insufficient_privilege/undefined_table) is operational and
+        // must trigger backoff rather than quarantining valid records.
+        DbError::Sqlx(sqlx::Error::Database(db_err)) => db_err
+            .code()
+            .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
+        DbError::Turso(_)
+        | DbError::Sqlx(_)
+        | DbError::Io(_)
+        | DbError::InvalidConfig(_)
+        | DbError::Migration(_)
+        | DbError::NotFound(_) => false,
+    }
+}
+
+pub(crate) fn select_transcript_blob_for_sync(
+    guild_id: GuildId,
+    storage_key: &str,
+    local_blob: Option<Vec<u8>>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if max_bytes == 0 {
+        return None;
+    }
+    match local_blob {
+        Some(bytes) if bytes.len() <= max_bytes => Some(bytes),
+        Some(bytes) => {
+            tracing::warn!(
+                %guild_id,
+                storage_key,
+                byte_len = bytes.len(),
+                max_bytes,
+                "transcript html_gzip exceeds transcript_sync_max_bytes; mirroring metadata only"
+            );
+            None
+        }
+        None => None,
+    }
+}
+
 async fn apply_outbox_record_pg(
+    adapter: &DualDbAdapter,
     tx: &mut PgTransaction<'_, Postgres>,
     record: &OutboxRecord,
     seq: u64,
@@ -115,7 +220,9 @@ async fn apply_outbox_record_pg(
         OutboxEntity::TicketNote => apply_ticket_note_pg(tx, record, sync_seq).await,
         OutboxEntity::Infraction => apply_infraction_pg(tx, record, sync_seq).await,
         OutboxEntity::MemberEconomy => apply_member_economy_pg(tx, record, sync_seq).await,
-        OutboxEntity::TranscriptMetadata => apply_transcript_pg(tx, record, sync_seq).await,
+        OutboxEntity::TranscriptMetadata => {
+            apply_transcript_pg(adapter, tx, record, sync_seq).await
+        }
         OutboxEntity::AuditLog => apply_audit_log_pg(tx, record, sync_seq).await,
     }
 }
@@ -483,6 +590,7 @@ async fn apply_member_economy_pg(
 }
 
 async fn apply_transcript_pg(
+    adapter: &DualDbAdapter,
     tx: &mut PgTransaction<'_, Postgres>,
     record: &OutboxRecord,
     sync_seq: i64,
@@ -490,13 +598,25 @@ async fn apply_transcript_pg(
     match record.op {
         OutboxOp::Upsert => {
             let p: TranscriptMetadataOutboxPayload = serde_json::from_str(&record.payload_json)?;
+            // Option B: read html_gzip directly from local Turso during drain so blobs
+            // are never duplicated inside sync_outbox, honoring transcript_sync_max_bytes.
+            let local_blob = adapter
+                .load_local_transcript_blob(record.guild_id, &p.storage_key)
+                .await?;
+            let html_gzip = select_transcript_blob_for_sync(
+                record.guild_id,
+                &p.storage_key,
+                local_blob,
+                adapter.config.transcript_sync_max_bytes,
+            );
             sqlx::query(
                 "INSERT INTO ticket_transcripts \
                  (guild_id, ticket_id, storage_key, html_gzip, byte_len, created_at_epoch_ms, sync_seq) \
-                 VALUES ($1, $2, $3, NULL, $4, $5, $6) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
                  ON CONFLICT (storage_key) DO UPDATE SET \
                      guild_id = EXCLUDED.guild_id, \
                      ticket_id = EXCLUDED.ticket_id, \
+                     html_gzip = EXCLUDED.html_gzip, \
                      byte_len = EXCLUDED.byte_len, \
                      created_at_epoch_ms = EXCLUDED.created_at_epoch_ms, \
                      sync_seq = EXCLUDED.sync_seq \
@@ -505,6 +625,7 @@ async fn apply_transcript_pg(
             .bind(p.guild_id)
             .bind(p.ticket_id)
             .bind(p.storage_key)
+            .bind(html_gzip)
             .bind(p.byte_len)
             .bind(p.created_at_epoch_ms)
             .bind(sync_seq)
@@ -597,10 +718,13 @@ pub(crate) fn spawn_worker(
 
             if adapter.pg_pool().is_some() {
                 loop {
+                    if *shutdown.borrow() {
+                        return;
+                    }
                     match adapter.drain_outbox_once(config.batch_size).await {
                         Ok(outcome) => {
                             consecutive_failures = 0;
-                            if outcome.synced < config.batch_size as usize {
+                            if outcome.fetched < config.batch_size as usize {
                                 break;
                             }
                         }
@@ -1555,9 +1679,13 @@ mod tests {
             turso_path: db_path,
             supabase_url: None,
             supabase_max_connections: 5,
+            transcript_sync_max_bytes: crate::DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         })
         .await?;
-        assert!(adapter.fetch_pending(10).await?.is_empty());
+        assert_eq!(
+            adapter.fetch_pending(10).await?,
+            Vec::<nebulosa_domain::OutboxRecord>::new()
+        );
 
         let econ = nebulosa_app::EconomyRepo::get_member_economy(
             &adapter,
@@ -1627,6 +1755,101 @@ mod tests {
             "partial .db file must be removed so hydration retries cleanly"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn poison_error_classifier_and_transcript_blob_cap_behave_safely() -> Result<(), DbError> {
+        let json_err = serde_json::from_str::<serde_json::Value>("{bad")
+            .err()
+            .ok_or_else(|| DbError::InvalidData("expected json parse error".to_owned()))?;
+        assert!(is_row_poison_error(&DbError::Json(json_err)));
+        assert!(is_row_poison_error(&DbError::InvalidData(
+            "bad payload".to_owned()
+        )));
+        assert!(!is_row_poison_error(&DbError::Sqlx(
+            sqlx::Error::PoolTimedOut
+        )));
+        assert!(!is_row_poison_error(&DbError::InvalidConfig(
+            "bad".to_owned()
+        )));
+
+        let gid = GuildId::new(10)?;
+        let small = Some(vec![1_u8, 2, 3, 4]);
+        assert_eq!(
+            select_transcript_blob_for_sync(gid, "transcripts/10/1/1", small.clone(), 4),
+            small
+        );
+        assert_eq!(
+            select_transcript_blob_for_sync(gid, "transcripts/10/1/1", small.clone(), 3),
+            None
+        );
+        assert_eq!(
+            select_transcript_blob_for_sync(gid, "transcripts/10/1/1", Some(Vec::new()), 0),
+            None
+        );
+        assert_eq!(
+            select_transcript_blob_for_sync(gid, "transcripts/10/1/1", small, 0),
+            None
+        );
+        assert_eq!(
+            select_transcript_blob_for_sync(gid, "transcripts/10/1/1", None, 1024),
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn outbox_quarantine_isolates_poison_row_after_max_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = DualDbAdapter::open_in_memory().await?;
+        let gid = GuildId::new(700)?;
+        let poison = OutboxRecord::new(
+            gid,
+            OutboxEntity::AuditLog,
+            "poison-1",
+            OutboxOp::Upsert,
+            "{not-valid-json",
+            1_000,
+        )?;
+        let healthy = OutboxRecord::new(
+            gid,
+            OutboxEntity::AuditLog,
+            "healthy-1",
+            OutboxOp::Upsert,
+            r#"{"id":2}"#,
+            1_001,
+        )?;
+        let poison_seq = adapter.enqueue(&poison).await?;
+        let healthy_seq = adapter.enqueue(&healthy).await?;
+
+        for attempt in 1..DEFAULT_MAX_OUTBOX_ATTEMPTS {
+            let quarantined = adapter
+                .record_outbox_failure(
+                    poison_seq,
+                    "json parse failed",
+                    DEFAULT_MAX_OUTBOX_ATTEMPTS,
+                    1_000 + i64::from(attempt),
+                )
+                .await?;
+            assert!(!quarantined);
+            assert_eq!(adapter.fetch_pending(10).await?.len(), 2);
+        }
+
+        let quarantined = adapter
+            .record_outbox_failure(
+                poison_seq,
+                "json parse failed",
+                DEFAULT_MAX_OUTBOX_ATTEMPTS,
+                2_000,
+            )
+            .await?;
+        assert!(quarantined);
+        assert_eq!(adapter.quarantined_outbox_count().await?, 1);
+
+        let remaining = adapter.fetch_pending(10).await?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].seq, Some(healthy_seq));
         Ok(())
     }
 }

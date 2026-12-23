@@ -331,6 +331,8 @@ pub enum CardKind {
         rank: Option<u32>,
         /// Current coin balance.
         coins: u64,
+        /// Guild XP curve base threshold for level 1.
+        base_xp: u64,
     },
     /// `/banana` visual outcome card.
     Banana {

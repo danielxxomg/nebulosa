@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use clap::Args;
 use nebulosa_app::Translator;
-use nebulosa_db::{DbConfig, DualDbAdapter, build_pg_connect_options, probe_supabase_connection};
+use nebulosa_db::{
+    DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES, DbConfig, DualDbAdapter, build_pg_connect_options,
+    probe_supabase_connection,
+};
 use nebulosa_discord::probe_bot_user;
 use nebulosa_domain::Locale;
 
@@ -32,9 +35,9 @@ pub const REQUIRED_FONT_ASSETS: [&str; 6] = [
     "assets/fonts/Twemoji.Mozilla.ttf",
 ];
 
-/// Required visual image asset paths relative to `NEBULOSA_ASSETS_DIR`.
-pub const REQUIRED_IMAGE_ASSETS: [&str; 10] = [
-    "assets/images/banana.webp",
+/// Required runtime visual image asset paths relative to `NEBULOSA_ASSETS_DIR`
+/// (kept in sync with `crates/nebulosa-render/src/assets.rs`).
+pub const REQUIRED_IMAGE_ASSETS: [&str; 7] = [
     "assets/images/banana/banana_01.webp",
     "assets/images/banana/banana_02.webp",
     "assets/images/banana/banana_03.webp",
@@ -42,8 +45,6 @@ pub const REQUIRED_IMAGE_ASSETS: [&str; 10] = [
     "assets/images/banana/banana_05.webp",
     "assets/images/banana/dorada.webp",
     "logo/Nebulosa-4x4-512.webp",
-    "logo/Nebulosa-4x4-transparent.png",
-    "logo/Nebulosa-Banner-optimized.webp",
 ];
 
 /// Arguments for `nebulosa doctor`.
@@ -513,6 +514,7 @@ impl LiveConnectivityProbes for DefaultLiveProbes {
                         turso_path: db_path.to_path_buf(),
                         supabase_url: None,
                         supabase_max_connections: 1,
+                        transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
                     })
                     .await
                     .map_err(|err| err.to_string())?;
@@ -735,8 +737,8 @@ fn redact_database_secret(raw: &str, database_url: &str) -> String {
     sanitized
 }
 
-/// Executes `nebulosa doctor` and returns an appropriate [`ExitCode`].
-pub async fn execute(args: DoctorArgs) -> ExitCode {
+/// Executes offline `nebulosa doctor` checks synchronously without creating a Tokio runtime.
+pub fn execute_offline(args: DoctorArgs) -> ExitCode {
     let cfg = match LoadedRuntimeConfig::load_from_process() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -744,11 +746,28 @@ pub async fn execute(args: DoctorArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let report = if args.live {
-        run_diagnostics_live(&cfg).await
+    let report = run_diagnostics(&cfg);
+    println!("{}", report.format_summary());
+    if report.has_failures(args.strict) {
+        ExitCode::FAILURE
     } else {
-        run_diagnostics(&cfg)
+        ExitCode::SUCCESS
+    }
+}
+
+/// Executes `nebulosa doctor` (including `--live` probes) and returns an appropriate [`ExitCode`].
+pub async fn execute(args: DoctorArgs) -> ExitCode {
+    if !args.live {
+        return execute_offline(args);
+    }
+    let cfg = match LoadedRuntimeConfig::load_from_process() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("[FAIL] Configuration load failed: {err}");
+            return ExitCode::FAILURE;
+        }
     };
+    let report = run_diagnostics_live(&cfg).await;
     println!("{}", report.format_summary());
     if report.has_failures(args.strict) {
         ExitCode::FAILURE
@@ -854,6 +873,7 @@ mod tests {
             turso_path: db_path.clone(),
             supabase_url: None,
             supabase_max_connections: 1,
+            transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
         })
         .await?;
 
@@ -886,7 +906,7 @@ mod tests {
         assert!(!ok_report.has_failures(true));
         let ok_rendered = ok_report.format_summary();
         assert!(ok_rendered.contains("Live Turso Probe"));
-        assert!(ok_rendered.contains("verified 1 schema migration(s)"));
+        assert!(ok_rendered.contains("verified 2 schema migration(s)"));
         assert!(ok_rendered.contains("Live Supabase Probe"));
         assert!(ok_rendered.contains("Live Discord REST"));
         assert!(ok_rendered.contains("@NebulosaBot (id=42000000000"));

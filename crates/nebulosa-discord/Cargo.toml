@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
 
 [dependencies]
 nebulosa-domain.workspace = true
@@ -16,11 +18,12 @@ twilight-util.workspace = true
 twilight-validate.workspace = true
 twilight-interactions.workspace = true
 rustls.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 wiremock.workspace = true
 serde_json.workspace = true
 

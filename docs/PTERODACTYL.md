@@ -1,13 +1,13 @@
-# Deploying NebulosaBotRust on Pterodactyl
+# Deploying Nebulosa on Pterodactyl
 
-NebulosaBotRust is packaged as a single native Rust binary (`nebulosa`) designed to run cleanly inside a Pterodactyl Rust Egg or container split under `/home/container`.
+Nebulosa (`danielxxomg/nebulosa`) is packaged as a single native Rust binary (`nebulosa`) designed to run cleanly inside a Pterodactyl Rust Egg or container split under `/home/container`.
 
 ## 1. Container & Rust Egg Setup
 
 ### Option A: Official `Dockerfile` Image
 The repository [`Dockerfile`](../Dockerfile) uses a two-stage build:
-- **Builder (`rust:1.96.1-slim-bookworm`):** Installs `gcc`, `libc6-dev`, `pkg-config`, and `ca-certificates` (required to compile `libwebp-sys` for `takumi` animated WebP rendering) and compiles `cargo build --release --locked --bin nebulosa`.
-- **Runtime (`debian:bookworm-slim`):** Installs `ca-certificates` and `tzdata`, creates the non-root `container` user with home `/home/container`, copies the binary to `/usr/local/bin/nebulosa`, copies `Nebulosa-Assets` to `/home/container/Nebulosa-Assets`, and starts with:
+- **Builder (`rust:1.100.1-slim-bookworm`):** Installs `gcc`, `libc6-dev`, `pkg-config`, and `ca-certificates` (required to compile `libwebp-sys` for `takumi` animated WebP rendering) and compiles `cargo build --release --locked --bin nebulosa` (workspace MSRV is `1.94`; CI and Docker pin `1.100.1`).
+- **Runtime (`debian:bookworm-slim`):** Installs `ca-certificates` and `tzdata`, creates the non-root `container` user with home `/home/container`, copies the binary to `/usr/local/bin/nebulosa`, copies the required runtime subset of `Nebulosa-Assets` (6 fonts + 7 images) to `/home/container/Nebulosa-Assets`, and starts with:
   ```text
   ENTRYPOINT ["nebulosa"]
   CMD ["run"]
@@ -39,7 +39,7 @@ When `/home/container` exists, Nebulosa automatically resolves its default paths
 
 **Mount Requirement:** Ensure `/home/container/data` is backed by persistent Pterodactyl storage so `/home/container/data/nebulosa.db` survives container restarts.
 
-**Cold-Start Hydration:** If `/home/container/data/nebulosa.db` does not exist on disk at startup and `SUPABASE_DATABASE_URL` is configured, `nebulosa run` automatically restores the local database from Supabase inside a `REPEATABLE READ` snapshot transaction before opening Turso or starting Discord shards.
+**Cold-Start Hydration:** If `/home/container/data/nebulosa.db` does not exist on disk at startup and `SUPABASE_DATABASE_URL` is configured, `nebulosa run` automatically restores the local database from Supabase inside a `REPEATABLE READ` snapshot transaction before opening Turso or starting Discord shards. Ticket transcript `html_gzip` blobs are mirrored from local Turso during outbox drain (never duplicated inside `sync_outbox`) up to `transcript_sync_max_bytes`. Inactive infractions and audit logs are purged per TOML `[retention_days].{infractions,audit_logs}`, while ticket transcripts follow per-guild `/config retention transcript_days:`.
 
 ## 3. Environment Variables & `nebulosa.toml`
 
@@ -70,6 +70,7 @@ default_locale = "es" # es | en | ja | zh-CN
 supabase_max_connections = 5 # Must stay 1..=5 for Supabase Free Tier
 outbox_batch_size = 100
 keepalive_interval_secs = 14400
+transcript_sync_max_bytes = 1048576 # Mirror Turso html_gzip to Supabase BYTEA up to 1 MiB (0/over cap keeps metadata only)
 
 [render]
 max_concurrent_renders = 2 # Use 1 or 2 on tight Pterodactyl RAM splits

@@ -2,7 +2,6 @@
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nebulosa_domain::{ChannelId, DomainError, GuildId, Locale, UserId};
 
@@ -14,16 +13,6 @@ use crate::{
 const MAX_SUMMARY_CHARS: usize = 500;
 const MAX_DETAILS_CHARS: usize = 700;
 const MAX_MESSAGE_CHARS: usize = 1_900;
-
-static NEXT_AUDIT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_audit_id(now_ms: i64) -> u64 {
-    let ts = u64::try_from(now_ms.max(0)).unwrap_or(0);
-    let capped_ts = ts.min((1_u64 << 43) - 1);
-    let seq = NEXT_AUDIT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let low = (seq % 0xF_FFFF) + 1;
-    (capped_ts << 20) | low
-}
 
 /// Structured input describing an auditable guild or watchdog event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +126,7 @@ impl AuditService {
 
         let now_ms = self.clock.now_epoch_ms();
         let entry = AuditLogEntry {
-            id: next_audit_id(now_ms),
+            id: crate::ids::next_monotonic_id(now_ms),
             guild_id: input.guild_id,
             kind: kind.to_owned(),
             actor_id: input.actor_id,

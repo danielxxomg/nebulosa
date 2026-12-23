@@ -33,8 +33,21 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    let default_workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+    let worker_threads = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| (1..=64).contains(&n))
+        .unwrap_or(default_workers);
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+}
+
+fn main() -> ExitCode {
     nebulosa_discord::install_tls_provider();
     init_tracing();
 
@@ -47,8 +60,21 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Doctor(args) => commands::doctor::execute(args).await,
-        Command::Run(args) => commands::run::execute(args).await,
+        Command::Doctor(args) if !args.live => commands::doctor::execute_offline(args),
+        Command::Doctor(args) => match build_tokio_runtime() {
+            Ok(rt) => rt.block_on(commands::doctor::execute(args)),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize Tokio runtime");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Run(args) => match build_tokio_runtime() {
+            Ok(rt) => rt.block_on(commands::run::execute(args)),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize Tokio runtime");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

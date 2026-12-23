@@ -1,7 +1,6 @@
 //! Greeting dispatch and WYSIWYG `dry_run` preview service (Phase 4).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nebulosa_domain::{
@@ -217,7 +216,6 @@ pub struct GreetingService {
     audit_repo: Option<Arc<dyn AuditLogRepo>>,
     clock: Arc<dyn ClockPort>,
     render_timeout: Duration,
-    audit_seq: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for GreetingService {
@@ -245,7 +243,6 @@ impl GreetingService {
             audit_repo: None,
             clock: Arc::new(SystemClock),
             render_timeout: DEFAULT_RENDER_TIMEOUT,
-            audit_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -580,7 +577,7 @@ impl GreetingService {
         };
         let now_ms = self.clock.now_epoch_ms();
         let entry = AuditLogEntry {
-            id: next_audit_id(now_ms, &self.audit_seq),
+            id: crate::ids::next_monotonic_id(now_ms),
             guild_id,
             kind: "greeting.config".to_owned(),
             actor_id: Some(actor_id),
@@ -774,17 +771,6 @@ const fn is_bidi_or_isolate(ch: char) -> bool {
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
     )
-}
-
-fn next_audit_id(now_ms: i64, counter: &AtomicU64) -> u64 {
-    let seq = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let ts = u64::try_from(now_ms.max(0)).unwrap_or(0);
-    let combined = if ts == 0 {
-        seq
-    } else {
-        (ts << 16) | (seq & 0xFFFF)
-    };
-    (combined & i64::MAX.cast_unsigned()).max(1)
 }
 
 /// Bounded `tokio::sync::mpsc` queue using non-blocking `try_send` with immediate

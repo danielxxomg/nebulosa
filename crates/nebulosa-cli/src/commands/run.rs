@@ -5,14 +5,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use nebulosa_app::{GuildConfigService, HelpCatalog, NebulosaCaches, Translator};
+use nebulosa_app::{
+    ClockPort, GuildConfigService, HelpCatalog, NebulosaCaches, SystemClock, Translator,
+};
 use nebulosa_db::{DbConfig, DualDbAdapter, OutboxWorkerConfig};
 use nebulosa_discord::{BotDependencies, DiscordBot, DiscordRuntimeConfig};
 use nebulosa_render::CardRenderer;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::commands::doctor::{CheckStatus, DiagnosticReport, run_diagnostics};
-use crate::config::{CliError, LoadedRuntimeConfig, is_placeholder_secret, mask_database_url};
+use crate::config::{
+    CliError, LoadedRuntimeConfig, RetentionTomlConfig, is_placeholder_secret, mask_database_url,
+};
+
+const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_hours(6);
+const RETENTION_BATCH_LIMIT: u32 = 500;
+const MS_PER_DAY: i64 = 86_400_000;
 
 /// Arguments for `nebulosa run`.
 #[derive(Debug, Clone, Copy, Default, Args)]
@@ -33,6 +42,8 @@ pub struct RuntimeWiringPlan {
     pub discord_config: DiscordRuntimeConfig,
     /// Maximum concurrent animated WebP card renders.
     pub max_concurrent_renders: usize,
+    /// Animated WebP framerate wired into `CardRenderer::with_animation_fps`.
+    pub animation_fps: u32,
 }
 
 /// Validates non-interactive startup prerequisites and logs masked telemetry.
@@ -128,6 +139,7 @@ pub fn build_runtime_wiring(cfg: &LoadedRuntimeConfig) -> Result<RuntimeWiringPl
             .as_ref()
             .map(|s| s.expose().to_owned()),
         supabase_max_connections: cfg.toml.database.supabase_max_connections,
+        transcript_sync_max_bytes: cfg.toml.database.transcript_sync_max_bytes,
     };
     db_config
         .validate()
@@ -151,6 +163,7 @@ pub fn build_runtime_wiring(cfg: &LoadedRuntimeConfig) -> Result<RuntimeWiringPl
         outbox_config,
         discord_config,
         max_concurrent_renders: cfg.toml.render.max_concurrent_renders,
+        animation_fps: cfg.toml.render.animation_fps,
     })
 }
 
@@ -202,13 +215,21 @@ async fn run_live_runtime(cfg: &LoadedRuntimeConfig) -> Result<(), Box<dyn std::
     let db = Arc::new(DualDbAdapter::open(plan.db_config).await?);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let outbox_handle = db.spawn_outbox_worker(plan.outbox_config, shutdown_rx.clone());
+    let retention_handle = spawn_retention_worker(
+        Arc::clone(&db),
+        &cfg.toml.retention_days,
+        shutdown_rx.clone(),
+    );
 
     let translator = Arc::new(Translator::new()?);
-    let renderer = Arc::new(CardRenderer::from_assets_dir(
-        &cfg.assets_dir,
-        plan.max_concurrent_renders,
-        Arc::clone(&translator),
-    )?);
+    let renderer = Arc::new(
+        CardRenderer::from_assets_dir(
+            &cfg.assets_dir,
+            plan.max_concurrent_renders,
+            Arc::clone(&translator),
+        )?
+        .with_animation_fps(plan.animation_fps),
+    );
 
     let caches = NebulosaCaches::default();
     let guild_configs = Arc::new(GuildConfigService::new(
@@ -244,12 +265,91 @@ async fn run_live_runtime(cfg: &LoadedRuntimeConfig) -> Result<(), Box<dyn std::
 
     let _ = shutdown_tx.send(true);
     signal_task.abort();
+    if let Err(join_err) = retention_handle.await {
+        tracing::warn!(error = %join_err, "retention worker join failed during shutdown");
+    }
     if let Err(join_err) = outbox_handle.await {
         tracing::warn!(error = %join_err, "outbox worker join failed during shutdown");
     }
 
     bot_result?;
     Ok(())
+}
+
+fn spawn_retention_worker(
+    db: Arc<DualDbAdapter>,
+    retention: &RetentionTomlConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let infraction_days = retention.infractions;
+    let audit_log_days = retention.audit_logs;
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RETENTION_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let now_ms = SystemClock.now_epoch_ms();
+                    let inf_cutoff = now_ms.saturating_sub(i64::from(infraction_days).saturating_mul(MS_PER_DAY));
+                    let audit_cutoff = now_ms.saturating_sub(i64::from(audit_log_days).saturating_mul(MS_PER_DAY));
+
+                    let mut total_inf = 0_u64;
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        match db.purge_expired_infractions(inf_cutoff, RETENTION_BATCH_LIMIT).await {
+                            Ok(purged) => {
+                                total_inf += purged;
+                                if purged < u64::from(RETENTION_BATCH_LIMIT) {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "expired infraction retention sweep failed");
+                                break;
+                            }
+                        }
+                    }
+                    if total_inf > 0 {
+                        tracing::info!(purged = total_inf, days = infraction_days, "purged expired inactive infractions");
+                    }
+
+                    let mut total_audit = 0_u64;
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        match db.purge_expired_audit_logs(audit_cutoff, RETENTION_BATCH_LIMIT).await {
+                            Ok(purged) => {
+                                total_audit += purged;
+                                if purged < u64::from(RETENTION_BATCH_LIMIT) {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "expired audit log retention sweep failed");
+                                break;
+                            }
+                        }
+                    }
+                    if total_audit > 0 {
+                        tracing::info!(purged = total_audit, days = audit_log_days, "purged expired audit logs");
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn wait_for_shutdown_signal() {
@@ -334,6 +434,11 @@ mod tests {
         );
         assert_eq!(plan.discord_config.default_locale, Locale::Es);
         assert_eq!(plan.max_concurrent_renders, 2);
+        assert_eq!(plan.animation_fps, 24);
+        assert_eq!(
+            plan.db_config.transcript_sync_max_bytes,
+            nebulosa_db::DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

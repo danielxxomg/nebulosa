@@ -673,7 +673,10 @@ async fn help_autocomplete_and_unknown_custom_id_work() -> Result<(), Box<dyn st
         .as_ref()
         .and_then(|d| d.choices.as_ref())
         .ok_or("autocomplete choices")?;
-    assert!(!choices.is_empty());
+    assert_ne!(
+        choices,
+        &Vec::<twilight_model::application::command::CommandOptionChoice>::new()
+    );
     assert!(serde_json::to_string(choices)?.contains("doctor"));
 
     let help_ix = guild_command_interaction(

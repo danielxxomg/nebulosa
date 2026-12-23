@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use nebulosa_domain::{
     BananaRoll, ChannelId, DailyClaimResult, DomainError, GuildId, LeaderboardEntry,
     LeaderboardKey, LeaderboardSort, Locale, MemberEconomy, RoleId, UserId, compute_rank,
-    sort_leaderboard, xp_progress_percent,
+    xp_progress_percent,
 };
 
 use crate::{
@@ -30,16 +30,6 @@ pub const MAX_DICE_SIDES: u32 = 10_000;
 
 /// Maximum character length permitted for `/fun 8ball` questions.
 pub const MAX_8BALL_QUESTION_CHARS: usize = 300;
-
-static NEXT_ECON_AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_audit_id(now_ms: i64) -> u64 {
-    let ts = u64::try_from(now_ms.max(0)).unwrap_or(0);
-    let capped_ts = ts.min((1_u64 << 43) - 1);
-    let seq = NEXT_ECON_AUDIT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let low = (seq % 0xF_FFFF) + 1;
-    (capped_ts << 20) | low
-}
 
 /// Outcome returned by [`EconomyService::claim_daily`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,7 +253,7 @@ impl EconomyService {
 
             if let Some(audit) = &self.audit_repo {
                 let entry = AuditLogEntry {
-                    id: next_audit_id(now_ms),
+                    id: crate::ids::next_monotonic_id(now_ms),
                     guild_id,
                     kind: "economy.daily".to_owned(),
                     actor_id: Some(user_id),
@@ -333,9 +323,8 @@ impl EconomyService {
         let key = LeaderboardKey::new(guild_id, sort, page)?;
         let cfg = self.guild_configs.get_or_default(guild_id).await?;
 
-        if let Some(cached) = self.caches.get_leaderboard(key).await {
+        if let Some((cached, has_next)) = self.caches.get_leaderboard_page(key).await {
             let entries = (*cached).clone();
-            let has_next = entries.len() == LEADERBOARD_PAGE_SIZE;
             return Ok(LeaderboardPage {
                 guild_id,
                 locale: cfg.locale,
@@ -347,28 +336,28 @@ impl EconomyService {
             });
         }
 
-        let mut all = self
-            .economy_repo
-            .list_all_member_scores(guild_id, sort)
-            .await?;
-        sort_leaderboard(&mut all);
-
-        let offset = usize::try_from(page - 1)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(LEADERBOARD_PAGE_SIZE);
-        let page_entries: Vec<LeaderboardEntry> = if offset < all.len() {
-            all.iter()
-                .skip(offset)
-                .take(LEADERBOARD_PAGE_SIZE)
-                .copied()
-                .collect()
-        } else {
-            Vec::new()
+        let page_size_u32 = u32::try_from(LEADERBOARD_PAGE_SIZE).unwrap_or(10);
+        let Some(offset_u32) = (page - 1).checked_mul(page_size_u32) else {
+            return Ok(LeaderboardPage {
+                guild_id,
+                locale: cfg.locale,
+                sort,
+                page,
+                entries: Vec::new(),
+                cache_hit: false,
+                has_next: false,
+            });
         };
-        let has_next = all.len() > offset.saturating_add(page_entries.len());
+        let fetch_limit = page_size_u32.saturating_add(1);
+        let mut page_entries = self
+            .economy_repo
+            .list_leaderboard(guild_id, sort, fetch_limit, offset_u32)
+            .await?;
+        let has_next = page_entries.len() > LEADERBOARD_PAGE_SIZE;
+        page_entries.truncate(LEADERBOARD_PAGE_SIZE);
 
         self.caches
-            .insert_leaderboard(key, page_entries.clone())
+            .insert_leaderboard_page(key, page_entries.clone(), has_next)
             .await;
 
         Ok(LeaderboardPage {
@@ -425,6 +414,7 @@ impl EconomyService {
                     xp: member.xp,
                     rank,
                     coins: member.coins,
+                    base_xp: cfg.xp.base_xp,
                 },
             };
             match renderer.render_card(req).await {
@@ -614,7 +604,7 @@ impl EconomyService {
 
         if let Some(audit) = &self.audit_repo {
             let entry = AuditLogEntry {
-                id: next_audit_id(now_ms),
+                id: crate::ids::next_monotonic_id(now_ms),
                 guild_id,
                 kind: "economy.level_up".to_owned(),
                 actor_id: Some(user_id),
@@ -1017,7 +1007,7 @@ mod tests {
 
     use nebulosa_domain::{
         BananaVariant, DAILY_COOLDOWN_MS, DAILY_GRACE_WINDOW_MS, GuildConfig, LevelRoleMode,
-        LevelRoleTier, MessageId,
+        LevelRoleTier, MessageId, sort_leaderboard,
     };
 
     use super::*;
@@ -1530,7 +1520,55 @@ mod tests {
         assert!(dice.rolls.iter().all(|&r| (1..=6).contains(&r)));
 
         let eight_ball = fun_normal.ask_8ball(gid, "Will tests pass?").await?;
-        assert!(!eight_ball.answer.is_empty());
+        assert_ne!(eight_ball.answer, "");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn leaderboard_cache_hit_preserves_exact_has_next_on_page_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let gid = GuildId::new(77)?;
+        let guild_repo = Arc::new(InMemoryGuildRepo::default());
+        let econ_repo = Arc::new(InMemoryEconomyRepo::default());
+        let caches = NebulosaCaches::new(16, 64);
+        let translator = Arc::new(Translator::new()?);
+        let svc = EconomyService::new(
+            Arc::new(GuildConfigService::new(guild_repo, caches.clone())),
+            Arc::clone(&econ_repo) as Arc<dyn EconomyRepo>,
+            caches,
+            translator,
+        );
+
+        // Exactly 10 entries (exact multiple of LEADERBOARD_PAGE_SIZE): has_next must stay false on hit.
+        for i in 1_u64..=10 {
+            let mut m = MemberEconomy::new(gid, UserId::new(i)?, 1_000);
+            m.xp = i * 10;
+            econ_repo.upsert_member_economy(&m).await?;
+        }
+
+        let miss_10 = svc.get_leaderboard(gid, LeaderboardSort::Xp, 1).await?;
+        assert!(!miss_10.cache_hit);
+        assert_eq!(miss_10.entries.len(), 10);
+        assert!(!miss_10.has_next);
+
+        let hit_10 = svc.get_leaderboard(gid, LeaderboardSort::Xp, 1).await?;
+        assert!(hit_10.cache_hit);
+        assert_eq!(hit_10.entries.len(), 10);
+        assert!(!hit_10.has_next);
+
+        // Add 11th member and invalidate: has_next must be true on both miss and hit.
+        let mut m11 = MemberEconomy::new(gid, UserId::new(11)?, 1_000);
+        m11.xp = 110;
+        econ_repo.upsert_member_economy(&m11).await?;
+        svc.caches.invalidate_guild_leaderboard(gid).await;
+
+        let miss_11 = svc.get_leaderboard(gid, LeaderboardSort::Xp, 1).await?;
+        assert!(!miss_11.cache_hit);
+        assert!(miss_11.has_next);
+
+        let hit_11 = svc.get_leaderboard(gid, LeaderboardSort::Xp, 1).await?;
+        assert!(hit_11.cache_hit);
+        assert!(hit_11.has_next);
         Ok(())
     }
 }

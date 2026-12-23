@@ -68,6 +68,8 @@ pub struct BotDependencies {
     pub card_delivery: Option<Arc<dyn CardDeliveryPort>>,
     /// Optional ticket channel creation, lock/unlock, and message archival port.
     pub channel_admin: Option<Arc<dyn TicketChannelPort>>,
+    /// Optional concrete Twilight REST adapter for multi-channel V2 posting and cold-cache lookups.
+    pub rest: Option<Arc<crate::TwilightRestAdapter>>,
 }
 
 impl BotDependencies {
@@ -96,6 +98,7 @@ impl BotDependencies {
             gateway: None,
             card_delivery: None,
             channel_admin: None,
+            rest: None,
         }
     }
 
@@ -152,6 +155,14 @@ impl BotDependencies {
     #[must_use]
     pub fn with_channel_admin(mut self, channel_admin: Arc<dyn TicketChannelPort>) -> Self {
         self.channel_admin = Some(channel_admin);
+        self
+    }
+
+    /// Attaches the concrete [`crate::TwilightRestAdapter`] for multi-channel V2 posting
+    /// and cold-cache moderation hierarchy verification.
+    #[must_use]
+    pub fn with_rest(mut self, rest: Arc<crate::TwilightRestAdapter>) -> Self {
+        self.rest = Some(rest);
         self
     }
 }

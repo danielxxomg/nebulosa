@@ -8,10 +8,15 @@ use crate::DbError;
 /// Embedded Turso initial migration SQL.
 pub const TURSO_MIGRATION_0001: &str = include_str!("../migrations/turso/0001_initial.sql");
 
+/// Embedded Turso outbox quarantine migration SQL.
+pub const TURSO_MIGRATION_0002: &str =
+    include_str!("../migrations/turso/0002_outbox_quarantine.sql");
+
 /// Embedded Postgres initial migration SQL.
 pub const POSTGRES_MIGRATION_0001: &str = include_str!("../migrations/postgres/0001_initial.sql");
 
 const MIGRATION_V1_NAME: &str = "0001_initial";
+const MIGRATION_V2_NAME: &str = "0002_outbox_quarantine";
 const PG_MIGRATION_LOCK_KEY: i64 = 74_839_201;
 
 pub(crate) async fn migrate_turso(conn: &mut Connection, now_epoch_ms: i64) -> Result<(), DbError> {
@@ -29,10 +34,38 @@ pub(crate) async fn migrate_turso(conn: &mut Connection, now_epoch_ms: i64) -> R
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .await?;
 
+    apply_turso_migration_if_missing(
+        &tx,
+        1,
+        MIGRATION_V1_NAME,
+        TURSO_MIGRATION_0001,
+        now_epoch_ms,
+    )
+    .await?;
+    apply_turso_migration_if_missing(
+        &tx,
+        2,
+        MIGRATION_V2_NAME,
+        TURSO_MIGRATION_0002,
+        now_epoch_ms,
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_turso_migration_if_missing(
+    tx: &turso::transaction::Transaction<'_>,
+    version: i64,
+    name: &str,
+    sql: &str,
+    now_epoch_ms: i64,
+) -> Result<(), DbError> {
     let mut rows = tx
         .query(
             "SELECT version FROM schema_migrations WHERE version = ?1",
-            (1_i64,),
+            (version,),
         )
         .await?;
     let already_applied = rows.next().await?.is_some();
@@ -40,17 +73,15 @@ pub(crate) async fn migrate_turso(conn: &mut Connection, now_epoch_ms: i64) -> R
     drop(rows);
 
     if !already_applied {
-        for stmt in split_sql_statements(TURSO_MIGRATION_0001) {
+        for stmt in split_sql_statements(sql) {
             tx.execute(&stmt, ()).await?;
         }
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_epoch_ms) VALUES (?1, ?2, ?3)",
-            (1_i64, MIGRATION_V1_NAME, now_epoch_ms),
+            (version, name, now_epoch_ms),
         )
         .await?;
     }
-
-    tx.commit().await?;
     Ok(())
 }
 

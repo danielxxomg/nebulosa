@@ -1006,7 +1006,10 @@ async fn t8b_probe_help_autocomplete_and_unknown_custom_ids()
         if let Some(id) = expected_id {
             assert!(serde_json::to_string(choices)?.contains(id));
         } else {
-            assert!(choices.is_empty());
+            assert_eq!(
+                choices,
+                &Vec::<twilight_model::application::command::CommandOptionChoice>::new()
+            );
         }
     }
 

@@ -1,5 +1,6 @@
 //! Support tickets `/ticket` slash commands, Components V2 staff bar, modal intake, and sweeps (Phase 6).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -603,7 +604,11 @@ pub async fn handle_component(
             .ok_or_else(|| {
                 DiscordError::Validation("selected ticket category no longer exists".to_owned())
             })?;
-        return build_open_ticket_modal(&category);
+        let parent_discord_category_id = interaction_channel_id(interaction)
+            .and_then(|cid| cache.channel(cid))
+            .and_then(|c| c.parent_id)
+            .and_then(|pid| ChannelId::new(pid.get()).ok());
+        return build_open_ticket_modal_with_parent(&category, parent_discord_category_id);
     }
 
     if let Some(rest) = comp.custom_id.strip_prefix(CID_TICKET_BAR_PREFIX) {
@@ -684,7 +689,18 @@ pub async fn handle_modal_submit(
     let Some(cat_raw) = modal.custom_id.strip_prefix(CID_TICKET_MODAL_OPEN_PREFIX) else {
         return build_stale_component_response(locale, &deps.translator);
     };
-    let category_id: CategoryId = cat_raw.parse()?;
+    let (category_id, parent_discord_category_id) = match cat_raw.split_once(':') {
+        Some((cat_part, parent_part)) => {
+            let cid: CategoryId = cat_part.parse()?;
+            let pid = if parent_part.trim().is_empty() {
+                None
+            } else {
+                Some(parent_part.parse::<ChannelId>()?)
+            };
+            (cid, pid)
+        }
+        None => (cat_raw.parse::<CategoryId>()?, None),
+    };
 
     let fields = extract_modal_text_inputs(modal);
     let subject = fields
@@ -725,7 +741,7 @@ pub async fn handle_modal_submit(
             subject,
             description,
             custom_answers,
-            parent_discord_category_id: None,
+            parent_discord_category_id,
         },
     )
     .await
@@ -855,6 +871,107 @@ pub fn build_ticket_staff_bar_components(
     Ok(components)
 }
 
+/// Builds the immutable V2 intake summary posted when a ticket opens (never overwritten by
+/// staff-bar status updates, so descriptions and custom answers remain intact).
+///
+/// # Errors
+///
+/// Returns [`DiscordError::Validation`] if V2 component limits fail.
+pub fn build_ticket_intake_components(
+    outcome: &OpenTicketOutcome,
+    locale: Locale,
+    translator: &Translator,
+) -> Result<Vec<Component>, DiscordError> {
+    let seq = format!("{:04}", outcome.ticket.sequence_number);
+    let mut args = FluentArgs::new();
+    args.set("ticket", seq.as_str());
+    args.set("category", outcome.category.name.as_str());
+    let heading = tr(
+        translator,
+        locale,
+        "ticket-opened",
+        Some(&args),
+        &format!(
+            "Ticket **#{seq}** created under **{}**. Please describe your issue clearly.",
+            outcome.category.name
+        ),
+    );
+    let mut body = format_staff_bar_body(&outcome.ticket, Some(&outcome.category.name));
+    for (label, val) in &outcome.custom_answers {
+        let _ = write!(body, "\n• **{label}:** {}", truncate_chars(val, 400));
+    }
+    let container = ContainerBuilder::new()
+        .accent_color(Some(NEBULOSA_ACCENT_COLOR))
+        .component(
+            TextDisplayBuilder::new(truncate_chars(
+                &format!("## Ticket #{seq}\n{heading}"),
+                2_000,
+            ))
+            .build(),
+        )
+        .component(TextDisplayBuilder::new(truncate_chars(&body, 2_000)).build())
+        .build();
+
+    let components = vec![Component::Container(container)];
+    validate_v2_components(&components)?;
+    Ok(components)
+}
+
+/// Builds the Components V2 message posted when a ticket or subticket channel is created,
+/// combining the localized welcome header, custom intake answers, and the 5-button staff bar.
+///
+/// # Errors
+///
+/// Returns [`DiscordError::Validation`] if V2 component limits fail.
+pub fn build_opened_ticket_components(
+    outcome: &OpenTicketOutcome,
+    locale: Locale,
+    translator: &Translator,
+) -> Result<Vec<Component>, DiscordError> {
+    let seq = format!("{:04}", outcome.ticket.sequence_number);
+    let mut args = FluentArgs::new();
+    args.set("ticket", seq.as_str());
+    args.set("category", outcome.category.name.as_str());
+    let heading = tr(
+        translator,
+        locale,
+        "ticket-opened",
+        Some(&args),
+        &format!(
+            "Ticket **#{seq}** created under **{}**. Please describe your issue clearly.",
+            outcome.category.name
+        ),
+    );
+    let mut body = format_staff_bar_body(&outcome.ticket, Some(&outcome.category.name));
+    for (label, val) in &outcome.custom_answers {
+        let _ = write!(body, "\n• **{label}:** {}", truncate_chars(val, 400));
+    }
+    let row = build_staff_bar_action_row(&outcome.ticket, locale, translator);
+
+    let container = ContainerBuilder::new()
+        .accent_color(Some(NEBULOSA_ACCENT_COLOR))
+        .component(
+            TextDisplayBuilder::new(truncate_chars(
+                &format!("## Ticket #{seq}\n{heading}"),
+                2_000,
+            ))
+            .build(),
+        )
+        .component(TextDisplayBuilder::new(truncate_chars(&body, 2_000)).build())
+        .component(
+            SeparatorBuilder::new()
+                .spacing(SeparatorSpacingSize::Small)
+                .divider(true)
+                .build(),
+        )
+        .component(row)
+        .build();
+
+    let components = vec![Component::Container(container)];
+    validate_v2_components(&components)?;
+    Ok(components)
+}
+
 fn format_staff_bar_body(ticket: &Ticket, category_name: Option<&str>) -> String {
     let status_line = match ticket.status {
         TicketStatus::Open => "Open (unclaimed)".to_owned(),
@@ -960,6 +1077,20 @@ fn build_staff_bar_action_row(
 pub fn build_open_ticket_modal(
     category: &TicketCategory,
 ) -> Result<InteractionResponse, DiscordError> {
+    build_open_ticket_modal_with_parent(category, None)
+}
+
+/// Builds a native Discord ticket intake modal carrying an optional Discord category parent ID
+/// in its `custom_id` (`v2:ticket:modal:open:<category_id>:<parent_category_id>`).
+///
+/// # Errors
+///
+/// Returns [`DiscordError::Validation`] if custom fields exceed `MAX_CUSTOM_FIELDS` or
+/// fail Twilight V2 component validation.
+pub fn build_open_ticket_modal_with_parent(
+    category: &TicketCategory,
+    parent_discord_category_id: Option<ChannelId>,
+) -> Result<InteractionResponse, DiscordError> {
     if category.custom_fields.len() > MAX_CUSTOM_FIELDS {
         return Err(DiscordError::Validation(format!(
             "category exceeds maximum of {MAX_CUSTOM_FIELDS} custom fields"
@@ -1023,12 +1154,17 @@ pub fn build_open_ticket_modal(
     }
 
     validate_v2_components(&labels)?;
-    Ok(ModalBuilder::new(
-        format!("{CID_TICKET_MODAL_OPEN_PREFIX}{}", category.id.get()),
-        truncate_chars(&category.name, 45),
-        labels,
-    )
-    .build())
+    let custom_id = match parent_discord_category_id {
+        Some(parent_id) => {
+            format!(
+                "{CID_TICKET_MODAL_OPEN_PREFIX}{}:{}",
+                category.id.get(),
+                parent_id.get()
+            )
+        }
+        None => format!("{CID_TICKET_MODAL_OPEN_PREFIX}{}", category.id.get()),
+    };
+    Ok(ModalBuilder::new(custom_id, truncate_chars(&category.name, 45), labels).build())
 }
 
 /// Spawns the background ticket maintenance task running inactivity/timer sweeps,
@@ -1058,7 +1194,7 @@ pub fn spawn_ticket_maintenance(
         let mut ticker = tokio::time::interval(tick_every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut reconciled_startup = false;
+        let mut reconciled_guilds: HashSet<u64> = HashSet::new();
         loop {
             if *shutdown.borrow() {
                 break;
@@ -1071,13 +1207,52 @@ pub fn spawn_ticket_maintenance(
                     }
                 }
                 _ = ticker.tick() => {
-                    run_maintenance_pass(&service, &cache, !reconciled_startup).await;
-                    reconciled_startup = true;
+                    run_maintenance_pass_tracking(&service, &cache, &mut reconciled_guilds).await;
                 }
             }
         }
         tracing::info!("ticket maintenance worker stopped cleanly");
     })
+}
+
+async fn run_maintenance_pass_tracking(
+    service: &TicketService,
+    cache: &DefaultInMemoryCache,
+    reconciled_guilds: &mut HashSet<u64>,
+) {
+    let now_ms = SystemClock.now_epoch_ms();
+    let guild_ids: Vec<_> = cache.iter().guilds().map(|g| *g.key()).collect();
+    if guild_ids.is_empty() {
+        return;
+    }
+    for tw_gid in guild_ids {
+        let Ok(guild_id) = GuildId::new(tw_gid.get()) else {
+            continue;
+        };
+        let guild_name = resolve_guild_name(cache, tw_gid);
+        if !reconciled_guilds.contains(&tw_gid.get()) {
+            match service.reconcile_guild_tickets(guild_id, now_ms).await {
+                Ok(_) => {
+                    reconciled_guilds.insert(tw_gid.get());
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, %guild_id, "ticket startup reconcile failed");
+                }
+            }
+        }
+        if let Err(err) = service
+            .sweep_inactivity_and_timers(guild_id, &guild_name, now_ms)
+            .await
+        {
+            tracing::warn!(error = %err, %guild_id, "ticket inactivity/timer sweep failed");
+        }
+        if let Err(err) = service
+            .purge_expired_transcripts(guild_id, now_ms, DEFAULT_PURGE_BATCH_LIMIT)
+            .await
+        {
+            tracing::warn!(error = %err, %guild_id, "ticket transcript purge failed");
+        }
+    }
 }
 
 /// Runs a single maintenance pass (optional orphan reconciliation + inactivity/timer sweep +
@@ -1133,7 +1308,7 @@ async fn handle_panel(
         .channel
         .or_else(|| interaction_channel_id(interaction))
         .ok_or_else(|| DiscordError::Validation("missing target channel".to_owned()))?;
-    let _channel_id = ChannelId::new(target_cid.get())?;
+    let channel_id = ChannelId::new(target_cid.get())?;
 
     let categories = service.list_categories(guild_id).await?;
     let components = build_ticket_panel_components(
@@ -1143,6 +1318,24 @@ async fn handle_panel(
         locale,
         &deps.translator,
     )?;
+
+    if cmd.channel.is_some() {
+        if let Some(rest) = &deps.rest {
+            rest.send_v2_components(channel_id, &components).await?;
+            let confirm = build_accented_v2_components(
+                None,
+                &format!("Ticket panel posted in <#{}>.", channel_id.get()),
+                NEBULOSA_SUCCESS_ACCENT_COLOR,
+            )?;
+            return v2_channel_response(confirm, true);
+        }
+        if Some(target_cid) != interaction_channel_id(interaction) {
+            return Err(DiscordError::InvalidConfig(
+                "discord REST adapter is not configured to post ticket panels to another channel"
+                    .to_owned(),
+            ));
+        }
+    }
     v2_channel_response(components, false)
 }
 
@@ -1157,19 +1350,19 @@ async fn handle_open(
     let categories = service.list_categories(guild_id).await?;
     let category = resolve_category(&categories, &cmd.category)?;
 
+    let parent_discord_category_id = cmd
+        .discord_category
+        .map(|id| ChannelId::new(id.get()))
+        .transpose()?;
+
     let Some(subject) = cmd
         .subject
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return build_open_ticket_modal(&category);
+        return build_open_ticket_modal_with_parent(&category, parent_discord_category_id);
     };
-
-    let parent_discord_category_id = cmd
-        .discord_category
-        .map(|id| ChannelId::new(id.get()))
-        .transpose()?;
 
     open_root_and_respond(
         service,
@@ -1811,6 +2004,59 @@ async fn notify_new_ticket_channel(
     outcome: &OpenTicketOutcome,
     locale: Locale,
 ) {
+    if let Some(rest) = &deps.rest {
+        // Post intake summary and staff bar as separate messages so Claim/Unclaim/Close/Reopen
+        // updates never overwrite submitted description or custom answers.
+        match build_ticket_intake_components(outcome, locale, &deps.translator) {
+            Ok(intake_components) => {
+                if let Err(err) = rest
+                    .send_v2_components(outcome.channel_id, &intake_components)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        channel_id = %outcome.channel_id,
+                        "failed posting intake summary into newly opened ticket channel"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    channel_id = %outcome.channel_id,
+                    "failed building intake summary for newly opened ticket channel"
+                );
+            }
+        }
+        match build_ticket_staff_bar_components(
+            &outcome.ticket,
+            Some(&outcome.category.name),
+            locale,
+            &deps.translator,
+        ) {
+            Ok(bar_components) => {
+                if let Err(err) = rest
+                    .send_v2_components(outcome.channel_id, &bar_components)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        channel_id = %outcome.channel_id,
+                        "failed posting V2 staff bar into newly opened ticket channel"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    channel_id = %outcome.channel_id,
+                    "failed building V2 staff bar for newly opened ticket channel"
+                );
+            }
+        }
+        return;
+    }
+
     let Some(gateway) = &deps.gateway else {
         return;
     };

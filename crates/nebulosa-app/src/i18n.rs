@@ -244,7 +244,7 @@ mod tests {
 
         for locale in Locale::ALL {
             let texts = translator.all_message_texts(locale)?;
-            assert!(!texts.is_empty());
+            assert_ne!(texts, Vec::<(String, String)>::new());
             for (key, rendered) in texts {
                 assert!(
                     !rendered.contains('\u{2068}') && !rendered.contains('\u{2069}'),

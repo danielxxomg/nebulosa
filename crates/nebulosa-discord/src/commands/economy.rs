@@ -31,11 +31,11 @@ use twilight_util::builder::message::{
     ActionRowBuilder, ButtonBuilder, ContainerBuilder, SeparatorBuilder, TextDisplayBuilder,
 };
 
-use crate::commands::setup::{interaction_channel_id, tr};
+use crate::commands::setup::tr;
 use crate::components::{
     NEBULOSA_ACCENT_COLOR, NEBULOSA_SUCCESS_ACCENT_COLOR, NEBULOSA_WARN_ACCENT_COLOR,
-    build_v2_card_attachment_components, truncate_chars, v2_channel_response, v2_update_response,
-    validate_v2_components,
+    build_v2_card_attachment_components, no_allowed_mentions, truncate_chars, v2_channel_response,
+    v2_update_response, validate_v2_components,
 };
 use crate::{BotDependencies, DiscordError};
 
@@ -461,6 +461,7 @@ fn build_rank_response(
         let attachment = Attachment::from_bytes(filename.to_owned(), card.bytes.clone(), 1);
         return Ok(ChannelMessageBuilder::new()
             .flags(MessageFlags::IS_COMPONENTS_V2)
+            .allowed_mentions(no_allowed_mentions())
             .components(components)
             .attachments([attachment])
             .build());
@@ -646,9 +647,4 @@ fn format_cooldown_duration(retry_after_ms: i64) -> String {
     } else {
         format!("{secs}s")
     }
-}
-
-#[allow(dead_code)]
-fn _channel_hint(interaction: &Interaction) -> Option<ChannelId> {
-    interaction_channel_id(interaction).and_then(|id| ChannelId::new(id.get()).ok())
 }

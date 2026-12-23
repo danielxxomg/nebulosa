@@ -6,7 +6,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use nebulosa_db::{DbConfig, MAX_SUPABASE_CONNECTIONS};
+use nebulosa_db::{DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES, DbConfig, MAX_SUPABASE_CONNECTIONS};
 use nebulosa_domain::{GuildId, Locale};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -252,11 +252,12 @@ pub fn upsert_dotenv_content(existing: &str, updates: &[(&str, &str)]) -> String
     out
 }
 
-/// Writes `.env` safely while preserving existing keys and enforcing `0o600` Unix permissions.
+/// Writes `.env` safely while preserving existing keys and enforcing `0o600` Unix permissions
+/// atomically before any secret bytes touch the final path.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Io`] if directory creation, file write, or permission update fails.
+/// Returns [`CliError::Io`] if directory creation, file write, permission setup, or rename fails.
 pub fn write_env_file(path: &Path, updates: &[(&str, &str)]) -> Result<(), CliError> {
     let existing = if path.exists() {
         std::fs::read_to_string(path)?
@@ -269,12 +270,40 @@ pub fn write_env_file(path: &Path, updates: &[(&str, &str)]) -> Result<(), CliEr
         std::fs::create_dir_all(parent)?;
     }
     let next = upsert_dotenv_content(&existing, updates);
-    std::fs::write(path, next)?;
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("nebulosa-env"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(next.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
     }
     Ok(())
 }
@@ -302,6 +331,7 @@ impl Default for AppTomlConfig {
                 supabase_max_connections: MAX_SUPABASE_CONNECTIONS,
                 outbox_batch_size: 100,
                 keepalive_interval_secs: 14_400,
+                transcript_sync_max_bytes: DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES,
             },
             render: RenderTomlConfig {
                 max_concurrent_renders: 2,
@@ -328,6 +358,7 @@ impl AppTomlConfig {
             turso_path: PathBuf::from("validate.db"),
             supabase_url: None,
             supabase_max_connections: self.database.supabase_max_connections,
+            transcript_sync_max_bytes: self.database.transcript_sync_max_bytes,
         };
         db_cfg
             .validate()
@@ -371,6 +402,13 @@ pub struct DatabaseTomlConfig {
     pub outbox_batch_size: u32,
     /// Keepalive ping interval in seconds.
     pub keepalive_interval_secs: u64,
+    /// Maximum `html_gzip` transcript payload size mirrored to Supabase `BYTEA` (`0` = metadata only).
+    #[serde(default = "default_transcript_sync_max_bytes")]
+    pub transcript_sync_max_bytes: usize,
+}
+
+const fn default_transcript_sync_max_bytes() -> usize {
+    DEFAULT_TRANSCRIPT_SYNC_MAX_BYTES
 }
 
 /// `[render]` section of `nebulosa.toml`.

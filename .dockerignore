@@ -1,0 +1,14 @@
+.env*
+!.env.example
+target/
+.git/
+data/
+.archify/
+odd/
+.agents/
+*.md
+Nebulosa-Assets/logo/Nebulosa-Banner.png
+Nebulosa-Assets/logo/Nebulosa-4x4.png
+Nebulosa-Assets/logo/Nebulosa-4x4-transparent.png
+Nebulosa-Assets/assets/images/banana.webp
+Nebulosa-Assets/assets/images/banana/svg/

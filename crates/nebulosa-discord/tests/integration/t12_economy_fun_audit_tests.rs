@@ -1031,7 +1031,7 @@ async fn passive_message_xp_enforces_antispam_and_notify_channel()
     };
     assert_eq!(leveled_up, Some(1));
     assert_eq!(added_roles, vec![r1]);
-    assert!(removed_roles.is_empty());
+    assert_eq!(removed_roles, Vec::<RoleId>::new());
     assert_eq!(announced_channel_id, Some(notify_ch));
 
     assert!(matches!(
@@ -1096,7 +1096,7 @@ async fn passive_message_xp_cumulative_mode_preserves_prior_roles()
         } => {
             assert_eq!(leveled_up, Some(2));
             assert_eq!(added_roles, vec![r2]);
-            assert!(removed_roles.is_empty());
+            assert_eq!(removed_roles, Vec::<RoleId>::new());
             assert_eq!(announced_channel_id, Some(active_ch));
         }
         other @ MessageXpOutcome::Ignored { .. } => {
@@ -1560,7 +1560,10 @@ async fn message_audit_pipeline_skips_dms_bots_and_survives_send_failure()
             .await?
             .is_none()
     );
-    assert!(h.audit_repo.list_audit_logs(gid, 20).await?.is_empty());
+    assert_eq!(
+        h.audit_repo.list_audit_logs(gid, 20).await?,
+        Vec::<AuditLogEntry>::new()
+    );
 
     // 3) Discord channel send failure remains non-fatal after local AuditLogRepo persistence.
     let guild_del = MessageDelete {
@@ -1574,5 +1577,50 @@ async fn message_audit_pipeline_skips_dms_bots_and_survives_send_failure()
     assert!(non_fatal.dispatched_channel_id.is_none());
     assert!(non_fatal.dispatch_error.is_some());
     assert_eq!(h.audit_repo.list_audit_logs(gid, 20).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fun_8ball_suppresses_mentions_and_escapes_markdown_triggers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness(
+        Arc::new(MockCardRenderer::ok()),
+        Arc::new(SpyGateway::default()),
+    )?;
+    let cache = seed_cache();
+    let gid = GuildId::new(100)?;
+    let mut cfg = GuildConfig::new(gid);
+    cfg.locale = Locale::En;
+    h.guild_repo.upsert_guild_config(&cfg).await?;
+
+    let alice = make_user(1, "Alice", false);
+    let malicious = "@everyone @here <@&123456> **bold** `code`\n## fake heading";
+    let ball_ix = make_command_interaction(
+        100,
+        alice,
+        "fun",
+        "8ball",
+        vec![CommandDataOption {
+            name: "question".to_owned(),
+            value: CommandOptionValue::String(malicious.to_owned()),
+        }],
+    );
+    let resp = handle_fun_interaction(&ball_ix, cmd_data(&ball_ix)?, &cache, &h.deps).await?;
+    let data = resp.data.as_ref().ok_or("missing 8ball response data")?;
+    assert_eq!(
+        data.allowed_mentions
+            .as_ref()
+            .map(|am| (am.parse.as_slice(), am.replied_user)),
+        Some((&[][..], false))
+    );
+    let comps = data.components.as_ref().ok_or("missing 8ball components")?;
+    validate_v2_components(comps)?;
+    let json = serde_json::to_string(comps)?;
+    assert!(!json.contains("@everyone"));
+    assert!(!json.contains("@here"));
+    assert!(!json.contains("<@&123456>"));
+    assert!(!json.contains("\\n## fake heading"));
+    assert!(json.contains(r"\\*\\*bold\\*\\*"));
+    assert!(json.contains(r"\\`code\\`"));
     Ok(())
 }
